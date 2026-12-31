@@ -1,0 +1,22 @@
+MODULE Main;
+(* UniText and IO.Directories in one program. This does not build if any module of this package imports Storage.
+   It works in the current folder, which must be writable, and removes what it made. *)
+IMPORT UniText, IO, D := IO.Directories;
+
+PROCEDURE main(): INTEGER;
+VAR c: D.Cursor; entry: D.Entry; name, folder: STRING; why, found: INTEGER; present: BOOLEAN;
+BEGIN
+  name := "unitext-cafe\u{301}"; folder := UniText.NFC(name);
+  ASSERT(folder = "unitext-caf\u{E9}");
+  ASSERT(D.Create(folder, why) = IO.Ok);
+  ASSERT((D.CheckExists(folder, present, why) = IO.Ok) & present);
+  (* A file system may give a name back in another form, so compare names, not bytes. *)
+  ASSERT(D.Open(c, ".") = IO.Ok); found := 0;
+  WHILE D.Next(c, entry) DO
+    IF UniText.Equivalent(entry.name, name) THEN INC(found) END
+  END;
+  ASSERT((D.Status(c) = IO.End) & (found = 1));
+  ASSERT(D.Close(c) = IO.Ok);
+  ASSERT(D.Remove(folder, why) = IO.Ok)
+RETURN 0 END main;
+END Main.

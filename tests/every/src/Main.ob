@@ -1,0 +1,94 @@
+MODULE Main;
+(* What the library says about each character, without any file of the Unicode Consortium: its category, properties and mappings, what
+   becomes of it in each conversion, its combining class, what it does to a final sigma, and whether a text can be cut in front of it.
+   Module Sums has one number for all these answers about the characters of a block, made from the Unicode files by the second
+   implementation, tests/oracle. From 30000 on only the category, properties and mappings are asked of every character, and the rest of
+   E0000 to E01FF, where the marks and tags for other characters are, and of one in 64 elsewhere.
+   Which character a wrong answer is about, only the comparison of tests/oracle or tests/tables can tell, and they need the files.
+   No name here needs a heap, so this client also builds with --heap none. *)
+IMPORT Bytes, C := UniText.Core, U := Text.UTF8, Sums;
+
+CONST Room = 512;
+
+TYPE Text = RECORD bytes: ARRAY Room OF BYTE; used: INTEGER END;
+
+PROCEDURE Add(VAR t: Text; scalar: INTEGER);
+BEGIN ASSERT(U.Encode(t.bytes, t.used, scalar) = U.Ok)
+END Add;
+
+(* The hexadecimal number that starts here. at moves behind the separator after it. *)
+PROCEDURE Number(src: ARRAY OF BYTE; VAR at: INTEGER): INTEGER;
+VAR value, digit: INTEGER;
+BEGIN
+  value := 0; digit := 0;
+  WHILE digit >= 0 DO
+    digit := -1;
+    IF at < LEN(src) THEN
+      IF (src[at] >= 48) & (src[at] <= 57) THEN digit := src[at] - 48 ELSIF (src[at] >= 65) & (src[at] <= 70) THEN digit := src[at] - 55 END
+    END;
+    IF digit >= 0 THEN value := value * 16 + digit END; INC(at)
+  END
+RETURN value
+END Number;
+
+(* One number for a row of numbers. Another number in any one place gives another result, as the modulus is a prime. *)
+PROCEDURE Mix(VAR sum: INTEGER; value: INTEGER);
+BEGIN sum := (sum * 1000003 + value + 1) MOD 2147483647
+END Mix;
+
+PROCEDURE MixText(VAR sum: INTEGER; kind: INTEGER; from: Text);
+VAR out: Text; part: Bytes.Range; scalar, at: INTEGER;
+BEGIN
+  part.start := 0; part.count := from.used; ASSERT(C.Transform(kind, from.bytes, part, out.bytes, out.used, at) = C.Ok);
+  part.count := out.used;
+  WHILE part.count > 0 DO ASSERT(U.Next(out.bytes, part, scalar) = U.Ok); Mix(sum, scalar) END;
+  Mix(sum, 110000H)
+END MixText;
+
+(* Whether an a with this character behind it can be cut between the two. *)
+PROCEDURE CanCut(kind, scalar: INTEGER): BOOLEAN;
+VAR t: Text; part: Bytes.Range; cut: INTEGER;
+BEGIN
+  t.used := 0; Add(t, 61H); Add(t, scalar); part.start := 0; part.count := t.used;
+  ASSERT(C.LastBoundary(kind, t.bytes, part, cut) = C.Ok)
+RETURN cut = 1
+END CanCut;
+
+(* All the answers about one character. The word shows what the character is for a final sigma: at the start, and behind a letter. The
+   marks, one of each combining class, show its own class by the place that it gets among them. *)
+PROCEDURE Answers(VAR sum: INTEGER; scalar: INTEGER; marks: Text);
+VAR c: CHAR; one, word: Text; i: INTEGER;
+BEGIN
+  c := CHR(scalar);
+  Mix(sum, C.Category(c)); Mix(sum, 4 * ORD(C.IsUpper(c)) + 2 * ORD(C.IsLower(c)) + ORD(C.IsSpace(c)));
+  Mix(sum, ORD(C.UpperChar(c))); Mix(sum, ORD(C.LowerChar(c)));
+  (* From 30000 on no character is changed. But those of E0000 to E01FF count for the characters around them: they are Case_Ignorable. *)
+  IF (scalar < 30000H) OR (scalar >= 0E0000H) & (scalar < 0E0200H) OR (scalar MOD 64 = 0) THEN
+    one.used := 0; Add(one, scalar);
+    MixText(sum, C.NFC, one); MixText(sum, C.NFD, one); MixText(sum, C.Fold, one); MixText(sum, C.Upper, one);
+    word.used := 0; Add(word, scalar); Add(word, 3A3H); Add(word, 20H); Add(word, 41H); Add(word, scalar); Add(word, 3A3H);
+    MixText(sum, C.Lower, word);
+    Mix(sum, 4 * ORD(CanCut(C.NFC, scalar)) + 2 * ORD(CanCut(C.NFD, scalar)) + ORD(CanCut(C.Lower, scalar)));
+    IF ~CanCut(C.NFD, scalar) THEN
+      FOR i := 0 TO marks.used - 1 DO one.bytes[one.used + i] := marks.bytes[i] END; INC(one.used, marks.used);
+      MixText(sum, C.NFD, one)
+    END
+  END
+END Answers;
+
+PROCEDURE main(): INTEGER;
+VAR at, first, next, scalar, sum: INTEGER; marks: Text;
+BEGIN
+  at := 0; marks.used := 0; WHILE at < LEN(Sums.Marks) DO Add(marks, Number(Sums.Marks, at)) END;
+  at := 0; next := 0;
+  WHILE at < LEN(Sums.Blocks) DO
+    first := Number(Sums.Blocks, at); ASSERT(first = next); sum := 0;
+    IF first < 20000H THEN next := first + 200H ELSE next := first + 10000H END;
+    FOR scalar := first TO next - 1 DO
+      IF (scalar < 0D800H) OR (scalar > 0DFFFH) THEN Answers(sum, scalar, marks) END
+    END;
+    ASSERT(sum = Number(Sums.Blocks, at))
+  END;
+  ASSERT(next = 110000H)
+RETURN 0 END main;
+END Main.

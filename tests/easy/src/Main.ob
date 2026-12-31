@@ -1,0 +1,190 @@
+MODULE Main;
+(* The STRING layer. The expected values are worked out by hand from the data lines named beside them. *)
+IMPORT U := UniText, C := UniText.Core, Text, ASCII := Text.ASCII;
+
+(* a, b and their caseless keys agree, in both directions. *)
+PROCEDURE Match(a, b: STRING; same: BOOLEAN);
+BEGIN
+  ASSERT((U.EqualFold(a, b) = same) & (U.EqualFold(b, a) = same));
+  ASSERT((U.CaselessKey(a) = U.CaselessKey(b)) = same)
+END Match;
+
+PROCEDURE Normalization;
+BEGIN
+  ASSERT((U.NFC("") = "") & (U.NFD("") = "") & (U.NFC("plain") = "plain"));
+  ASSERT((U.NFD("\u{E9}") = "e\u{301}") & (U.NFC("e\u{301}") = "\u{E9}"));
+  (* Hangul: AC00 is 1100 1161, AC01 is 1100 1161 11A8. AC01 cannot take a second trailing consonant. *)
+  ASSERT((U.NFD("\u{AC00}\u{AC01}") = "\u{1100}\u{1161}\u{1100}\u{1161}\u{11A8}"));
+  ASSERT(U.NFC("\u{1100}\u{1161}\u{11A8}\u{11A8}") = "\u{AC01}\u{11A8}");
+  ASSERT(U.NFC("\u{AC00}\u{11A7}") = "\u{AC00}\u{11A7}");
+  (* 0958 is in Full_Composition_Exclusion: it comes apart and stays apart. *)
+  ASSERT(U.NFC("\u{958}") = "\u{915}\u{93C}");
+  (* Equal classes keep their order: 0301 and 0300 are both 230. 0323 is 220 and goes first. *)
+  ASSERT(U.NFD("x\u{301}\u{300}\u{323}") = "x\u{323}\u{301}\u{300}");
+  ASSERT(~U.Equivalent("x\u{301}\u{300}", "x\u{300}\u{301}"));
+  ASSERT(U.Equivalent("x\u{301}\u{323}", "x\u{323}\u{301}") & U.Equivalent("\u{212B}", "A\u{30A}"));
+  ASSERT(U.Equivalent("", "") & ~U.Equivalent("a", "A") & ~U.Equivalent("a", ""));
+  (* A text may start with marks, and may hold the character zero. *)
+  ASSERT(U.NFC("\u{301}\u{323}a\u{301}") = "\u{323}\u{301}\u{E1}");
+  ASSERT(U.NFC("a\0\u{301}") = "a\0\u{301}")
+END Normalization;
+
+PROCEDURE Caseless;
+BEGIN
+  (* CaseFolding.txt: 00DF F 0073 0073, 0130 F 0069 0307, 03C2 C 03C3, FB03 F 0066 0066 0069. *)
+  ASSERT((U.Fold("Stra\u{DF}e") = "strasse") & (U.Fold("\u{130}") = "i\u{307}") & (U.Fold("") = ""));
+  Match("Stra\u{DF}e", "STRASSE", TRUE); Match("\u{3C3}", "\u{3C2}", TRUE); Match("e\u{FB03}", "EFFI", TRUE);
+  Match("\u{C9}cole", "e\u{301}COLE", TRUE);
+  (* 0345 has class 240 but folds to the letter 03B9, so the text must be ordered before it is folded. *)
+  Match("\u{3B1}\u{345}\u{301}", "\u{3B1}\u{301}\u{345}", TRUE);
+  (* The Turkic lines of the file are not used, so dotless i is a different letter. *)
+  Match("I", "i", TRUE); Match("I", "\u{131}", FALSE);
+  Match("", "", TRUE); Match("", "a", FALSE); Match("ab", "a", FALSE); Match("e", "\u{E9}", FALSE)
+END Caseless;
+
+PROCEDURE Case;
+BEGIN
+  (* SpecialCasing.txt: 00DF; upper 0053 0053. FB03; upper 0046 0046 0049. 0390; upper 0399 0308 0301. 1F82; upper 1F0A 0399. *)
+  ASSERT((U.Upper("stra\u{DF}e \u{E9}") = "STRASSE \u{C9}") & (U.Upper("e\u{FB03}") = "EFFI") & (U.Upper("") = ""));
+  ASSERT((U.Upper("\u{390}") = "\u{399}\u{308}\u{301}") & (U.Upper("\u{1F82}") = "\u{1F0A}\u{399}"));
+  (* 0130; lower 0069 0307. No language has rules of its own. *)
+  ASSERT((U.Lower("\u{130}I") = "i\u{307}i") & (U.Upper("i\u{131}") = "II") & (U.Lower("") = ""));
+  (* The same file: 03A3; lower 03C2 under the condition Final_Sigma. Table 3-17 of the Standard says what that is. *)
+  ASSERT(U.Lower("\u{39F}\u{394}\u{3A5}\u{3A3}\u{3A3}\u{395}\u{3A5}\u{3A3}") = "\u{3BF}\u{3B4}\u{3C5}\u{3C3}\u{3C3}\u{3B5}\u{3C5}\u{3C2}");
+  ASSERT((U.Lower("\u{3A3}") = "\u{3C3}") & (U.Lower(" \u{3A3} ") = " \u{3C3} ") & (U.Lower("\u{3A3}\u{3A3}") = "\u{3C3}\u{3C2}"));
+  ASSERT((U.Lower("A\u{3A3}.") = "a\u{3C2}.") & (U.Lower("A\u{3A3}.B") = "a\u{3C3}.b") & (U.Lower("A\u{3A3} B") = "a\u{3C2} b"));
+  ASSERT((U.Lower("A'\u{3A3}'") = "a'\u{3C2}'") & (U.Lower("1\u{3A3}") = "1\u{3C3}") & (U.Lower("A\u{3A3}\u{301}\u{3A3}") = "a\u{3C3}\u{301}\u{3C2}"));
+  (* A sigma that is small already is not changed. *)
+  ASSERT((U.Lower("A\u{3C3}") = "a\u{3C3}") & (U.Upper("\u{3C3}\u{3C2}") = "\u{3A3}\u{3A3}"));
+  ASSERT((U.UpperChar("q") = "Q") & (U.LowerChar("Q") = "q") & (U.UpperChar("1") = "1") & (U.UpperChar(CHR(0DFH)) = CHR(0DFH)));
+  (* UnicodeData.txt: 10400 has the lowercase 10428. *)
+  ASSERT((U.LowerChar(CHR(10400H)) = CHR(10428H)) & (U.UpperChar(CHR(10428H)) = CHR(10400H)));
+  ASSERT(U.IsUpper("Q") & ~U.IsLower("Q") & U.IsLower("q") & ~U.IsUpper("q") & ~U.IsUpper("1") & ~U.IsLower("1"));
+  (* 2160, Roman numeral one, is Nl but has the property Uppercase. *)
+  ASSERT(U.IsUpper(CHR(2160H)) & ~U.IsLetter(CHR(2160H)) & (U.Category(CHR(2160H)) = U.Nl))
+END Case;
+
+(* A character of each category, which has the constant of that name in both modules. *)
+PROCEDURE Is(scalar: INTEGER; name: STRING; easy, core: INTEGER);
+BEGIN
+  ASSERT(easy = ORD(name[0]) * 256 + ORD(name[1])); ASSERT(core = easy);
+  IF name # "Cs" THEN ASSERT(U.Category(CHR(scalar)) = easy) END
+END Is;
+
+(* UnicodeData.txt, field 2. No CHAR is a surrogate. *)
+PROCEDURE Categories;
+BEGIN
+  Is(41H, "Lu", U.Lu, C.Lu); Is(61H, "Ll", U.Ll, C.Ll); Is(1C5H, "Lt", U.Lt, C.Lt); Is(2B0H, "Lm", U.Lm, C.Lm); Is(5D0H, "Lo", U.Lo, C.Lo);
+  Is(301H, "Mn", U.Mn, C.Mn); Is(903H, "Mc", U.Mc, C.Mc); Is(20DDH, "Me", U.Me, C.Me);
+  Is(30H, "Nd", U.Nd, C.Nd); Is(2160H, "Nl", U.Nl, C.Nl); Is(0BDH, "No", U.No, C.No);
+  Is(5FH, "Pc", U.Pc, C.Pc); Is(2DH, "Pd", U.Pd, C.Pd); Is(28H, "Ps", U.Ps, C.Ps); Is(29H, "Pe", U.Pe, C.Pe);
+  Is(201CH, "Pi", U.Pi, C.Pi); Is(201DH, "Pf", U.Pf, C.Pf); Is(21H, "Po", U.Po, C.Po);
+  Is(2BH, "Sm", U.Sm, C.Sm); Is(24H, "Sc", U.Sc, C.Sc); Is(5EH, "Sk", U.Sk, C.Sk); Is(0A9H, "So", U.So, C.So);
+  Is(20H, "Zs", U.Zs, C.Zs); Is(2028H, "Zl", U.Zl, C.Zl); Is(2029H, "Zp", U.Zp, C.Zp);
+  Is(9, "Cc", U.Cc, C.Cc); Is(0ADH, "Cf", U.Cf, C.Cf); Is(0, "Cs", U.Cs, C.Cs); Is(0E000H, "Co", U.Co, C.Co); Is(378H, "Cn", U.Cn, C.Cn)
+END Categories;
+
+(* A Greek iota below its letter goes behind all the marks only if it is the last of them. In NFD it always is, as it has the highest
+   combining class, 240. NFC can join it to the letter and leave another mark behind both. README.md, "Text". *)
+PROCEDURE Iota;
+BEGIN
+  ASSERT(U.NFC("\u{3B7}\u{304}\u{345}") = "\u{1FC3}\u{304}");
+  ASSERT(U.Upper(U.NFD("\u{3B7}\u{304}\u{345}")) = "\u{397}\u{304}\u{399}");
+  ASSERT(U.Upper(U.NFD("\u{1FC3}\u{304}")) = "\u{397}\u{304}\u{399}");
+  ASSERT(U.Upper(U.NFC("\u{3B7}\u{304}\u{345}")) = "\u{397}\u{399}\u{304}");       (* why it must not be NFC *)
+  ASSERT(U.NFC("\u{3B1}\u{323}\u{345}") = "\u{1FB3}\u{323}");
+  ASSERT(U.Upper(U.NFD("\u{3B1}\u{323}\u{345}")) = "\u{391}\u{323}\u{399}");
+  ASSERT(U.Upper(U.NFD("\u{1FB3}\u{323}")) = "\u{391}\u{323}\u{399}");
+  ASSERT(U.Upper(U.NFC("\u{3B1}\u{323}\u{345}")) = "\u{391}\u{399}\u{323}");
+  ASSERT(U.NFC(U.Upper(U.NFD("\u{1FC3}\u{301}"))) = "\u{389}\u{399}")
+END Iota;
+
+(* README.md, "Turkish": first the letters that are other pairs there, then the rest. *)
+PROCEDURE Turkish;
+VAR s: STRING;
+BEGIN
+  ASSERT(Text.Replace("di\u{15F} \u{131}l\u{131}k", "i", "\u{130}", s) & (U.Upper(s) = "D\u{130}\u{15E} ILIK"));
+  ASSERT(Text.Replace("D\u{130}\u{15E} ILIK", "\u{130}", "i", s) & Text.Replace(s, "I", "\u{131}", s));
+  ASSERT(U.Lower(s) = "di\u{15F} \u{131}l\u{131}k")
+END Turkish;
+
+(* The text calls of the standard library know ASCII only. There both agree, but for two characters that fold into it. *)
+PROCEDURE StandardLibrary;
+VAR i: INTEGER; c: CHAR; one: STRING;
+BEGIN
+  FOR i := 0 TO 127 DO
+    c := CHR(i); one := STR(c);
+    ASSERT((U.Upper(one) = Text.UpperASCII(one)) & (U.Lower(one) = Text.LowerASCII(one)));
+    ASSERT(U.IsSpace(c) = ASCII.IsSpace(c))
+  END;
+  ASSERT((Text.UpperASCII("\u{E9}") = "\u{E9}") & (U.Upper("\u{E9}") = "\u{C9}"));
+  ASSERT(~Text.EqualFoldASCII("\u{E9}", "\u{C9}") & U.EqualFold("\u{E9}", "\u{C9}"));
+  (* CaseFolding.txt: 212A C 006B, the Kelvin sign, and 017F C 0073, the long s. *)
+  ASSERT(U.EqualFold("k", "\u{212A}") & ~Text.EqualFoldASCII("k", "\u{212A}"));
+  ASSERT(U.EqualFold("s", "\u{17F}") & ~Text.EqualFoldASCII("s", "\u{17F}"));
+  (* PropList.txt: the space without a break and the ideographic space are White_Space. 200B, the zero width space, is not. *)
+  ASSERT(U.IsSpace(CHR(0A0H)) & U.IsSpace(CHR(3000H)) & U.IsSpace(CHR(85H)) & ~U.IsSpace(CHR(200BH)));
+  ASSERT(~ASCII.IsSpace(CHR(0A0H)) & (LEN(Text.Trim("\u{A0}a ")) = 2))
+END StandardLibrary;
+
+(* README.md, "Keys that you store". *)
+PROCEDURE AllAssigned(s: STRING): BOOLEAN;
+VAR i, count: INTEGER;
+BEGIN
+  i := 0; count := LEN(s);
+  WHILE (i < count) & U.IsAssigned(s[i]) DO INC(i) END
+RETURN i = count
+END AllAssigned;
+
+PROCEDURE Characters;
+BEGIN
+  ASSERT(U.IsLetter("a") & U.IsLetter(CHR(4E00H)) & ~U.IsLetter("1") & U.IsDigit("1") & U.IsDigit(CHR(661H)));
+  ASSERT(~U.IsDigit(CHR(0B2H)));
+  ASSERT((U.Category("a") = U.Ll) & (U.Category(CHR(9)) = U.Cc) & (U.Category(CHR(301H)) = U.Mn));
+  ASSERT((U.Category(CHR(0E000H)) = U.Co) & (U.Category(CHR(378H)) = U.Cn) & (U.Category(CHR(10FFFFH)) = U.Cn));
+  ASSERT(U.IsAssigned("a") & U.IsAssigned(CHR(0E000H)) & ~U.IsAssigned(CHR(378H)) & (U.Version() = "16.0.0"));
+  ASSERT(AllAssigned("") & AllAssigned("Andr\u{E9}") & ~AllAssigned("a\u{378}b"))
+END Characters;
+
+(* Longer than any fixed buffer: the result is still right, and all storage is given back. *)
+PROCEDURE LongRun;
+VAR i: INTEGER; dots, accents, pairs: STRING;
+BEGIN
+  dots := "\u{323}"; accents := "\u{301}"; pairs := "\u{301}\u{323}";
+  FOR i := 1 TO 14 DO dots := dots + dots; accents := accents + accents; pairs := pairs + pairs END;
+  ASSERT(U.NFD("q" + pairs) = "q" + dots + accents);
+  ASSERT(U.EqualFold("Q" + pairs, "q" + dots + accents))
+END LongRun;
+
+(* The work arrays come in sizes that are powers of four. Take texts of every length around several of them.
+   The source has size + 1 bytes and its NFD has size + 2, so the two sizes also fall in different classes. *)
+PROCEDURE Sizes;
+VAR step, size: INTEGER; plain, text: STRING;
+BEGIN
+  plain := "x";
+  FOR step := 1 TO 8 DO plain := plain + plain END;   (* 256 letters *)
+  FOR step := 4 TO 9 DO                             (* 256 to 262144 *)
+    FOR size := LEN(plain) - 4 TO LEN(plain) + 1 DO
+      ASSERT(Text.Substr(plain + "xx", 0, size - 1, text));
+      ASSERT(U.NFD(text + "\u{E9}") = text + "e\u{301}");
+      ASSERT(U.NFC(text + "e\u{301}") = text + "\u{E9}")
+    END;
+    plain := plain + plain + plain + plain
+  END
+END Sizes;
+
+PROCEDURE Descriptions;
+BEGIN
+  ASSERT(U.Describe(C.Ok) = "The call did what it says.");
+  ASSERT(U.Describe(C.InvalidRange) = "The range is not inside the source array.");
+  ASSERT(U.Describe(C.NoSpace) = "The destination array is too short for the result. Measure tells how long it must be.");
+  ASSERT(U.Describe(C.InvalidUTF8) = "The source is not valid UTF-8.");
+  ASSERT(U.Describe(C.Unsupported) = "The kind of conversion is not one of the named constants.");
+  ASSERT((U.Describe(-1) = "This is not a status of UniText.Core.") & (U.Describe(C.Unsupported + 1) = U.Describe(-1)))
+END Descriptions;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Normalization; Caseless; Case; Categories; Iota; Turkish; StandardLibrary; Characters; LongRun; Sizes; Descriptions
+RETURN 0 END main;
+END Main.

@@ -1,0 +1,234 @@
+MODULE Main;
+(* The heap-free core. No name here needs a heap, so this client also builds with --heap none. *)
+IMPORT Bytes, C := UniText.Core, U := Text.UTF8, V := Vectors;
+
+CONST
+  Room = 512;
+  Copies = 34000;         (* of three marks, so more than 100,000 in the long run *)
+  Guard = 238;            (* never part of UTF-8 *)
+
+TYPE
+  Text = RECORD bytes: ARRAY Room OF BYTE; used: INTEGER END;
+
+VAR
+  long, sorted, got: ARRAY 6 * Copies + 8 OF BYTE;
+
+(* ---- Reading the vectors ---- *)
+
+PROCEDURE Digit(b: INTEGER): INTEGER;
+VAR d: INTEGER;
+BEGIN
+  IF (b >= 48) & (b <= 57) THEN d := b - 48
+  ELSIF (b >= 65) & (b <= 70) THEN d := b - 55
+  ELSE d := -1
+  END
+RETURN d
+END Digit;
+
+(* Read one number and the separator after it. *)
+PROCEDURE Number(src: ARRAY OF BYTE; VAR at: INTEGER; base: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  value := 0;
+  WHILE (at < LEN(src)) & (Digit(src[at]) >= 0) DO value := value * base + Digit(src[at]); INC(at) END;
+  INC(at)
+RETURN value
+END Number;
+
+(* Read scalars up to and including the next semicolon or line break. *)
+PROCEDURE Field(src: ARRAY OF BYTE; VAR at: INTEGER; VAR t: Text);
+VAR last: BOOLEAN;
+BEGIN
+  t.used := 0;
+  REPEAT
+    ASSERT(U.Encode(t.bytes, t.used, Number(src, at, 16)) = U.Ok);
+    last := (at > LEN(src)) OR (src[at - 1] # 32)
+  UNTIL last
+END Field;
+
+PROCEDURE Same(a, b: Text): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF a.used = b.used THEN WHILE (i < a.used) & (a.bytes[i] = b.bytes[i]) DO INC(i) END END
+RETURN (a.used = b.used) & (i = a.used)
+END Same;
+
+(* ---- Calls that must succeed ---- *)
+
+PROCEDURE Convert(kind: INTEGER; from: Text; VAR to: Text);
+VAR part: Bytes.Range; size, at: INTEGER;
+BEGIN
+  part.start := 0; part.count := from.used; size := -1; at := 99;
+  ASSERT((C.Measure(kind, from.bytes, part, size, at) = C.Ok) & (at = -1));
+  to.used := -1; at := 99;
+  ASSERT((C.Transform(kind, from.bytes, part, to.bytes, to.used, at) = C.Ok) & (at = -1));
+  ASSERT(to.used = size)
+END Convert;
+
+PROCEDURE Gives(kind: INTEGER; from, want: Text): BOOLEAN;
+VAR got: Text;
+BEGIN Convert(kind, from, got)
+RETURN Same(got, want)
+END Gives;
+
+(* ---- Tests ---- *)
+
+(* The invariants that NormalizationTest.txt states for NFC and NFD. *)
+PROCEDURE Official;
+VAR at, line, rows: INTEGER; c1, c2, c3, c4, c5: Text;
+BEGIN
+  at := 0; rows := 0;
+  WHILE at < LEN(V.Official) DO
+    line := Number(V.Official, at, 10); ASSERT(line > 0);
+    Field(V.Official, at, c1); Field(V.Official, at, c2); Field(V.Official, at, c3);
+    Field(V.Official, at, c4); Field(V.Official, at, c5);
+    ASSERT(Gives(C.NFC, c1, c2) & Gives(C.NFC, c2, c2) & Gives(C.NFC, c3, c2));
+    ASSERT(Gives(C.NFC, c4, c4) & Gives(C.NFC, c5, c4));
+    ASSERT(Gives(C.NFD, c1, c3) & Gives(C.NFD, c2, c3) & Gives(C.NFD, c3, c3));
+    ASSERT(Gives(C.NFD, c4, c5) & Gives(C.NFD, c5, c5));
+    INC(rows)
+  END;
+  ASSERT(rows > 600)
+END Official;
+
+PROCEDURE Cases;
+VAR at, rows: INTEGER; source, want, step, folded: Text;
+BEGIN
+  at := 0; rows := 0;
+  WHILE at < LEN(V.Cases) DO
+    Field(V.Cases, at, source);
+    Field(V.Cases, at, want); ASSERT(Gives(C.NFC, source, want) & Gives(C.NFC, want, want));
+    Field(V.Cases, at, want); ASSERT(Gives(C.NFD, source, want) & Gives(C.NFD, want, want));
+    Field(V.Cases, at, want); ASSERT(Gives(C.Fold, source, want) & Gives(C.Fold, want, want));
+    Convert(C.NFD, source, step); Convert(C.Fold, step, folded);
+    Field(V.Cases, at, want); ASSERT(Gives(C.NFD, folded, want));
+    Field(V.Cases, at, want); ASSERT(Gives(C.Upper, source, want));
+    Field(V.Cases, at, want); ASSERT(Gives(C.Lower, source, want));
+    INC(rows)
+  END;
+  ASSERT(rows > 650)
+END Cases;
+
+PROCEDURE Characters;
+VAR at, rows, category: INTEGER; c: CHAR;
+BEGIN
+  at := 0; rows := 0;
+  WHILE at < LEN(V.Characters) DO
+    c := CHR(Number(V.Characters, at, 16)); category := Number(V.Characters, at, 16);
+    ASSERT(C.Category(c) = category);
+    ASSERT(C.IsLetter(c) = (category = C.Lu) OR (category = C.Ll) OR (category = C.Lt) OR (category = C.Lm) OR (category = C.Lo));
+    ASSERT(C.IsDigit(c) = (category = C.Nd));
+    ASSERT(C.IsUpper(c) = (Number(V.Characters, at, 16) = 1));
+    ASSERT(C.IsLower(c) = (Number(V.Characters, at, 16) = 1));
+    ASSERT(C.IsSpace(c) = (Number(V.Characters, at, 16) = 1)); ASSERT(C.IsAssigned(c) = (category # C.Cn));
+    INC(rows)
+  END;
+  ASSERT(rows > 300);
+  (* UnicodeData.txt, fields 12 and 13. U+01C5 is the titlecase form of U+01C4 and U+01C6. *)
+  ASSERT((C.UpperChar(CHR(1C5H)) = CHR(1C4H)) & (C.LowerChar(CHR(1C5H)) = CHR(1C6H)));
+  ASSERT((C.UpperChar("a") = "A") & (C.LowerChar("A") = "a") & (C.UpperChar(CHR(0DFH)) = CHR(0DFH)))
+END Characters;
+
+(* A range inside a larger array: nothing outside it is read or written, and offsets are absolute. *)
+PROCEDURE Ranges;
+VAR src: ARRAY 8 OF BYTE; exact: ARRAY 4 OF BYTE; short: ARRAY 3 OF BYTE; wide: ARRAY 6 OF BYTE;
+    part: Bytes.Range; i, n, at: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(src) - 1 DO src[i] := Guard END;
+  (* U+00C5 U+0323 is A, dot below, ring above in NFD: five bytes. In NFC it is U+1EA0 U+030A. *)
+  src[2] := 0C3H; src[3] := 85H; src[4] := 0CCH; src[5] := 0A3H;
+  part.start := 2; part.count := 4;
+  FOR i := 0 TO LEN(wide) - 1 DO wide[i] := Guard END;
+  ASSERT((C.Transform(C.NFD, src, part, wide, n, at) = C.Ok) & (n = 5) & (at = -1));
+  ASSERT((wide[0] = 41H) & (wide[1] = 0CCH) & (wide[2] = 0A3H) & (wide[3] = 0CCH) & (wide[4] = 8AH));
+  ASSERT(wide[5] = Guard);
+
+  (* One byte short: nothing changes. Then a larger array succeeds. *)
+  n := 77; FOR i := 0 TO LEN(exact) - 1 DO exact[i] := Guard END;
+  ASSERT((C.Transform(C.NFD, src, part, exact, n, at) = C.NoSpace) & (n = 77) & (at = -1));
+  FOR i := 0 TO LEN(exact) - 1 DO ASSERT(exact[i] = Guard) END;
+  ASSERT((C.Measure(C.NFD, src, part, n, at) = C.Ok) & (n = 5));
+
+  (* Exactly enough, then one byte short, for the two bytes of U+00C5 with one ASCII letter before it. *)
+  src[1] := 41H; part.start := 1; part.count := 3;
+  ASSERT((C.Transform(C.NFC, src, part, short, n, at) = C.Ok) & (n = 3) & (short[0] = 41H) & (short[2] = 85H));
+  ASSERT((C.Transform(C.NFD, src, part, short, n, at) = C.NoSpace) & (n = 3) & (short[0] = 41H) & (short[2] = 85H));
+  ASSERT((C.Transform(C.NFD, src, part, exact, n, at) = C.Ok) & (n = 4) & (exact[3] = 8AH));
+
+  (* An empty range is fine anywhere, also at the end. *)
+  part.start := LEN(src); part.count := 0; n := 77;
+  ASSERT((C.Transform(C.NFC, src, part, short, n, at) = C.Ok) & (n = 0) & (short[0] = 41H));
+  ASSERT((C.Transform(C.Fold, src, part, short, n, at) = C.Ok) & (n = 0))
+END Ranges;
+
+PROCEDURE Refused(kind: INTEGER; src: ARRAY OF BYTE; start, count, status, errorAt: INTEGER);
+VAR part: Bytes.Range; dst: ARRAY 32 OF BYTE; i, n, at: INTEGER;
+BEGIN
+  part.start := start; part.count := count;
+  FOR i := 0 TO LEN(dst) - 1 DO dst[i] := Guard END;
+  n := 77; at := 99;
+  ASSERT(C.Transform(kind, src, part, dst, n, at) = status);
+  ASSERT((n = 77) & (at = errorAt));
+  FOR i := 0 TO LEN(dst) - 1 DO ASSERT(dst[i] = Guard) END;
+  at := 99;
+  ASSERT((C.Measure(kind, src, part, n, at) = status) & (n = 77) & (at = errorAt))
+END Refused;
+
+PROCEDURE Refusals;
+VAR src: ARRAY 8 OF BYTE; kind, i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(src) - 1 DO src[i] := 41H END;
+  Refused(0, src, 0, 1, C.Unsupported, -1); Refused(6, src, 0, 1, C.Unsupported, -1);
+  FOR kind := C.NFC TO C.Lower DO
+    Refused(kind, src, -1, 1, C.InvalidRange, -1); Refused(kind, src, 0, -1, C.InvalidRange, -1);
+    Refused(kind, src, 0, 9, C.InvalidRange, -1); Refused(kind, src, 8, 1, C.InvalidRange, -1);
+    Refused(kind, src, 9, 0, C.InvalidRange, -1);
+    (* U+1F600 is F0 9F 98 80. Cut it after each byte, once by the range and once by another letter. *)
+    src[3] := 0F0H; src[4] := 9FH; src[5] := 98H; src[6] := 80H;
+    FOR i := 1 TO 3 DO Refused(kind, src, 1, 2 + i, C.InvalidUTF8, 3) END;
+    src[6] := 41H; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    src[5] := 41H; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    src[4] := 41H; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    (* a stray continuation, an overlong slash, a surrogate and a value above 10FFFF *)
+    src[3] := 80H; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    src[3] := 0C0H; src[4] := 0AFH; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    src[3] := 0EDH; src[4] := 0A0H; src[5] := 80H; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    src[3] := 0F4H; src[4] := 90H; src[5] := 80H; src[6] := 80H; Refused(kind, src, 0, 8, C.InvalidUTF8, 3);
+    FOR i := 3 TO 6 DO src[i] := 41H END
+  END
+END Refusals;
+
+PROCEDURE Add(VAR to: ARRAY OF BYTE; VAR used: INTEGER; scalar: INTEGER);
+BEGIN ASSERT(U.Encode(to, used, scalar) = U.Ok) END Add;
+
+PROCEDURE CheckLong(kind: INTEGER; count, used: INTEGER);
+VAR part: Bytes.Range; i, n, at: INTEGER;
+BEGIN
+  part.start := 0; part.count := count;
+  ASSERT((C.Transform(kind, long, part, got, n, at) = C.Ok) & (n = used));
+  FOR i := 0 TO n - 1 DO ASSERT(got[i] = sorted[i]) END
+END CheckLong;
+
+(* A run far longer than any fixed buffer: a, then dot below (220), acute (230) and grave (230), many times. *)
+PROCEDURE LongRun;
+VAR i, n, used: INTEGER;
+BEGIN
+  n := 0; Add(long, n, 61H);
+  FOR i := 1 TO Copies DO Add(long, n, 323H); Add(long, n, 301H); Add(long, n, 300H) END;
+  used := 0; Add(sorted, used, 61H);
+  FOR i := 1 TO Copies DO Add(sorted, used, 323H) END;
+  FOR i := 1 TO Copies DO Add(sorted, used, 301H); Add(sorted, used, 300H) END;
+  CheckLong(C.NFD, n, used);
+  (* In NFC the first dot joins the letter as U+1EA1. The other dots block it, and U+1EA1 joins no accent. *)
+  used := 0; Add(sorted, used, 1EA1H);
+  FOR i := 2 TO Copies DO Add(sorted, used, 323H) END;
+  FOR i := 1 TO Copies DO Add(sorted, used, 301H); Add(sorted, used, 300H) END;
+  CheckLong(C.NFC, n, used)
+END LongRun;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Ranges; Refusals; Characters; Official; Cases; LongRun
+RETURN 0 END main;
+END Main.

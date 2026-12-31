@@ -1,0 +1,43 @@
+MODULE Main;
+(* Copy text from standard input to standard output in NFC, piece by piece, however long it is. *)
+IMPORT U := UniText.Core, C := IO.Console, IO, Bytes;
+
+CONST Room = 4096;                          (* the longest piece, and so the longest run of marks that is accepted *)
+
+VAR
+  piece: ARRAY Room OF BYTE;                (* read, and not converted yet *)
+  out: ARRAY 3 * Room OF BYTE;              (* a result has at most three times as many bytes *)
+
+(* A full piece has no place to cut: 1 if it is not UTF-8, else 2. Its last character may be cut off, which is no fault. *)
+PROCEDURE WhyFull(): INTEGER;
+VAR all: Bytes.Range; size, errorAt, exit: INTEGER;
+BEGIN
+  all.start := 0; all.count := Room; exit := 2;
+  IF (U.Measure(U.NFC, piece, all, size, errorAt) = U.InvalidUTF8) & (errorAt < Room - 3) THEN exit := 1 END
+RETURN exit
+END WhyFull;
+
+(* 0 when all is copied, 1 for text that is not UTF-8, 2 for too many marks in a row, 3 when reading or writing fails. *)
+PROCEDURE main(): INTEGER;
+VAR part, ready: Bytes.Range; used, got, cut, written, errorAt, sent, status, exit: INTEGER;
+BEGIN
+  used := 0; exit := 0;
+  REPEAT
+    status := C.ReadSome(piece, used, Room - used, got);
+    IF status = IO.Ok THEN INC(used, got) ELSIF status # IO.End THEN exit := 3 END;
+    (* At the end all that is left is converted. Before it only what the next piece cannot change. *)
+    part.start := 0; part.count := used; cut := used;
+    IF status = IO.Ok THEN ASSERT(U.LastBoundary(U.NFC, piece, part, cut) = U.Ok) END;
+    IF exit = 0 THEN
+      part.count := cut;
+      IF U.Transform(U.NFC, piece, part, out, written, errorAt) # U.Ok THEN exit := 1
+      ELSIF (cut = 0) & (used = Room) THEN exit := WhyFull()
+      ELSE
+        ready.start := 0; ready.count := written;
+        IF C.WriteAllRange(C.Stdout, out, ready, sent) # IO.Ok THEN exit := 3 END;
+        ASSERT(Bytes.Move(piece, cut, used - cut, 0)); DEC(used, cut)
+      END
+    END
+  UNTIL (status # IO.Ok) OR (exit # 0)
+RETURN exit END main;
+END Main.

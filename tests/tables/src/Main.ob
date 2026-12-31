@@ -1,0 +1,320 @@
+MODULE Main;
+(* Write src/UniText/Internal.ob to standard output:  tables DATA_FOLDER
+   The folder holds six files of the Unicode Character Database, version 16.0.0. The same input
+   gives the same output, byte for byte. Its head names the SHA-256 of each file: check first that
+   yours have them. *)
+IMPORT Text, Lines := IO.Files.Lines, IO, P := Process, C := IO.Console, Bytes;
+
+CONST Last = 10FFFFH; None = -1; Most = 4;    (* scalars in a decomposition *)
+
+TYPE
+  Fields = RECORD count: INTEGER; at: ARRAY 16 OF STRING END;
+  Scalars = RECORD count: INTEGER; at: ARRAY Most OF INTEGER END;
+  Table = ARRAY Last + 1 OF INTEGER;
+
+VAR
+  folder: STRING;
+  category, class, upper, lower, cased, space, ignorable: Table;
+  folding, direct, fullUpper, fullLower: Table;                   (* a place in scalars *)
+  excluded, isCased: ARRAY Last + 1 OF BOOLEAN;
+  scalars: ARRAY 8192 OF Scalars; used: INTEGER;
+  order: ARRAY 4096 OF INTEGER; pairs: INTEGER;                   (* scalars that compose, sorted by their pair *)
+  buffer: ARRAY 65536 OF BYTE; filled: INTEGER;
+
+(* ---- output ---- *)
+
+PROCEDURE Flush;
+VAR part: Bytes.Range; sent: INTEGER;
+BEGIN part.start := 0; part.count := filled; ASSERT(C.WriteAllRange(C.Stdout, buffer, part, sent) = IO.Ok); filled := 0
+END Flush;
+
+PROCEDURE Put(s: STRING);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO IF filled = LEN(buffer) THEN Flush END; buffer[filled] := ORD(s[i]); INC(filled) END
+END Put;
+
+PROCEDURE Line(s: STRING);
+BEGIN Put(s); Put("\n")
+END Line;
+
+(* A blank and six hexadecimal digits. *)
+PROCEDURE PutScalar(value: INTEGER);
+CONST Digits = "0123456789ABCDEF";
+VAR shift: INTEGER;
+BEGIN Put(" "); FOR shift := 20 TO 0 BY -4 DO Put(STR(Digits[ASR(value, shift) MOD 16])) END
+END PutScalar;
+
+(* ---- input ---- *)
+
+PROCEDURE Hex(s: STRING): INTEGER;
+VAR value, at: INTEGER;
+BEGIN ASSERT(Text.ParseIntBase(s, 16, value, at) = 0)
+RETURN value
+END Hex;
+
+PROCEDURE Open(VAR r: Lines.Reader; name: STRING);
+BEGIN ASSERT(Lines.Open(r, folder + "/" + name) = IO.Ok)
+END Open;
+
+(* The fields of the next line that has any, without the comment. *)
+PROCEDURE Next(VAR r: Lines.Reader; VAR f: Fields): BOOLEAN;
+VAR line, rest, field: STRING; found: BOOLEAN;
+BEGIN
+  f.count := 0;
+  REPEAT
+    found := Lines.NextText(r, line);
+    IF found THEN
+      IF Text.Cut(line, "#", field, rest) THEN line := field END; line := Text.Trim(line);
+      IF LEN(line) > 0 THEN
+        rest := line; WHILE Text.Cut(rest, ";", field, rest) DO f.at[f.count] := Text.Trim(field); INC(f.count) END;
+        f.at[f.count] := Text.Trim(rest); INC(f.count)
+      END
+    ELSE ASSERT(Lines.Status(r) = Lines.End); ASSERT(Lines.Close(r) = IO.Ok)
+    END
+  UNTIL ~found OR (f.count > 0)
+RETURN found
+END Next;
+
+PROCEDURE Keep(text: STRING; VAR place: INTEGER);
+VAR s: Scalars; rest, item: STRING;
+BEGIN
+  rest := text;
+  WHILE Text.Cut(rest, " ", item, rest) DO s.at[s.count] := Hex(item); INC(s.count) END;
+  s.at[s.count] := Hex(rest); INC(s.count); scalars[used] := s; place := used; INC(used)
+END Keep;
+
+PROCEDURE ReadData;
+VAR r: Lines.Reader; f: Fields; c, x, first, start, number, at: INTEGER;
+BEGIN
+  FOR c := 0 TO Last DO
+    category[c] := ORD("C") * 256 + ORD("n"); class[c] := 0; upper[c] := None; lower[c] := None; cased[c] := ORD("N");
+    space[c] := ORD("N"); ignorable[c] := ORD("N"); isCased[c] := FALSE;
+    folding[c] := None; direct[c] := None; fullUpper[c] := None; fullLower[c] := None; excluded[c] := FALSE
+  END;
+  Open(r, "UnicodeData.txt"); first := None;
+  WHILE Next(r, f) DO
+    c := Hex(f.at[0]);
+    IF Text.EndsWith(f.at[1], ", First>") THEN first := c
+    ELSE
+      start := first; IF start = None THEN start := c END; first := None;
+      ASSERT(Text.ParseInt(f.at[3], number, at) = 0);
+      FOR x := start TO c DO category[x] := ORD(f.at[2][0]) * 256 + ORD(f.at[2][1]); class[x] := number END;
+      IF (LEN(f.at[5]) > 0) & (f.at[5][0] # "<") THEN Keep(f.at[5], direct[c]) END;
+      IF LEN(f.at[12]) > 0 THEN upper[c] := Hex(f.at[12]) END; IF LEN(f.at[13]) > 0 THEN lower[c] := Hex(f.at[13]) END
+    END
+  END;
+  Open(r, "CaseFolding.txt");
+  WHILE Next(r, f) DO IF (f.at[1] = "C") OR (f.at[1] = "F") THEN Keep(f.at[2], folding[Hex(f.at[0])]) END END
+END ReadData;
+
+(* The lines "from..to ; name" and "scalar ; name" of a file. *)
+PROCEDURE ReadProperties(file: STRING);
+VAR r: Lines.Reader; f: Fields; from, to: STRING; c: INTEGER;
+BEGIN
+  Open(r, file);
+  WHILE Next(r, f) DO
+    IF f.count = 2 THEN
+      IF ~Text.Cut(f.at[0], "..", from, to) THEN from := f.at[0]; to := from END;
+      FOR c := Hex(from) TO Hex(to) DO
+        IF f.at[1] = "Full_Composition_Exclusion" THEN excluded[c] := TRUE
+        ELSIF f.at[1] = "White_Space" THEN space[c] := ORD("Y")
+        ELSIF f.at[1] = "Case_Ignorable" THEN ignorable[c] := ORD("Y")
+        ELSIF f.at[1] = "Cased" THEN isCased[c] := TRUE
+        ELSIF f.at[1] = "Uppercase" THEN ASSERT(cased[c] # ORD("L")); cased[c] := ORD("U")
+        ELSIF f.at[1] = "Lowercase" THEN ASSERT(cased[c] # ORD("U")); cased[c] := ORD("L")
+        END
+      END
+    END
+  END
+END ReadProperties;
+
+(* Whether a full mapping is the same one character as the simple mapping. *)
+PROCEDURE IsSimple(c: INTEGER; simple: Table; full: STRING): BOOLEAN;
+VAR one, rest: STRING; to: INTEGER; same: BOOLEAN;
+BEGIN
+  to := simple[c]; IF to = None THEN to := c END; same := FALSE;
+  IF ~Text.Cut(full, " ", one, rest) THEN same := Hex(full) = to END
+RETURN same
+END IsSimple;
+
+(* Rows without a condition go into the tables. Of the others, the library knows the final sigma by itself, and leaves out what depends
+   on a language. A condition of another kind would be news, so the program stops there. *)
+PROCEDURE ReadSpecialCasing;
+VAR r: Lines.Reader; f: Fields; c, sigmas: INTEGER;
+BEGIN
+  Open(r, "SpecialCasing.txt"); sigmas := 0;
+  WHILE Next(r, f) DO
+    c := Hex(f.at[0]);
+    IF f.count = 5 THEN
+      IF ~IsSimple(c, lower, f.at[1]) THEN Keep(f.at[1], fullLower[c]) END;
+      IF ~IsSimple(c, upper, f.at[3]) THEN Keep(f.at[3], fullUpper[c]) END
+    ELSIF f.at[4] = "Final_Sigma" THEN ASSERT((c = 3A3H) & (Hex(f.at[1]) = 3C2H) & (Hex(f.at[3]) = c)); INC(sigmas)
+    ELSE ASSERT(Text.StartsWith(f.at[4], "lt") OR Text.StartsWith(f.at[4], "tr") OR Text.StartsWith(f.at[4], "az"))
+    END
+  END;
+  ASSERT(sigmas = 1)
+END ReadSpecialCasing;
+
+(* Core.ob takes the property Cased from Uppercase, Lowercase and the category Lt. Here it is made sure that this is the same. *)
+PROCEDURE CheckCased;
+VAR c: INTEGER;
+BEGIN
+  FOR c := 0 TO Last DO
+    ASSERT(isCased[c] = ((cased[c] # ORD("N")) OR (category[c] = ORD("L") * 256 + ORD("t"))))
+  END
+END CheckCased;
+
+(* ---- tables ---- *)
+
+PROCEDURE Begin(name, comment: STRING; width: INTEGER);
+BEGIN Line("(* " + comment + " *)"); Line(name + "Width* = " + Text.FromInt(width) + ";"); Line(name + "* = \"\"\"")
+END Begin;
+
+PROCEDURE End;
+BEGIN Line("  \"\"\"::bytes;")
+END End;
+
+(* A row starts with a line's indentation, which is not part of the table. *)
+PROCEDURE Row(c: INTEGER);
+BEGIN Put(" "); PutScalar(c)
+END Row;
+
+(* One row for each run of scalars with the same value: letters of one or two, or a number. *)
+PROCEDURE Runs(name, comment: STRING; value: Table; width: INTEGER);
+VAR c, last: INTEGER;
+BEGIN
+  Begin(name, comment, width); last := None;
+  FOR c := 0 TO Last DO
+    IF value[c] # last THEN
+      last := value[c]; Row(c);
+      IF width = 14 THEN PutScalar(last)
+      ELSE Put(" "); IF last > 255 THEN Put(STR(CHR(last DIV 256))) END; Put(STR(CHR(last MOD 256)))
+      END;
+      Line("")
+    END
+  END;
+  End
+END Runs;
+
+PROCEDURE Mapping(name, comment: STRING; value: Table);
+VAR c: INTEGER;
+BEGIN
+  Begin(name, comment, 14); FOR c := 0 TO Last DO IF value[c] # None THEN Row(c); PutScalar(value[c]); Line("") END END; End
+END Mapping;
+
+PROCEDURE Expand(c: INTEGER; VAR s: Scalars);
+VAR i: INTEGER;
+BEGIN
+  IF direct[c] = None THEN s.at[s.count] := c; INC(s.count)
+  ELSE FOR i := 0 TO scalars[direct[c]].count - 1 DO Expand(scalars[direct[c]].at[i], s) END
+  END
+END Expand;
+
+PROCEDURE PutPadded(s: Scalars; count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  ASSERT((s.count > 0) & (s.count <= count));
+  FOR i := 0 TO count - 1 DO IF i < s.count THEN ASSERT(s.at[i] > 0); PutScalar(s.at[i]) ELSE PutScalar(0) END END
+END PutPadded;
+
+PROCEDURE Before(a, b: INTEGER): BOOLEAN;
+VAR p, q: Scalars;
+BEGIN p := scalars[direct[a]]; q := scalars[direct[b]]
+RETURN (p.at[0] < q.at[0]) OR (p.at[0] = q.at[0]) & (p.at[1] < q.at[1])
+END Before;
+
+PROCEDURE SortPairs;
+VAR c, i: INTEGER;
+BEGIN
+  FOR c := 0 TO Last DO
+    IF (direct[c] # None) & ~excluded[c] THEN
+      IF scalars[direct[c]].count = 2 THEN
+        i := pairs; WHILE (i > 0) & Before(c, order[i - 1]) DO order[i] := order[i - 1]; DEC(i) END;
+        order[i] := c; INC(pairs)
+      END
+    END
+  END
+END SortPairs;
+
+(* The first scalar with another value than the first scalar has. *)
+PROCEDURE FirstChange(value: Table): INTEGER;
+VAR c: INTEGER;
+BEGIN c := 1; WHILE value[c] = value[0] DO INC(c) END
+RETURN c
+END FirstChange;
+
+PROCEDURE Constant(name, value: STRING);
+BEGIN Line(name + "* = " + value + ";")
+END Constant;
+
+PROCEDURE Hexadecimal(value: INTEGER): STRING;
+RETURN "0" + Text.UpperASCII(Text.FromIntBase(value, 16)) + "H"
+END Hexadecimal;
+
+PROCEDURE WriteEdges;
+BEGIN
+  Line("(* The version of the Unicode Standard. *)"); Constant("Major", "16"); Constant("Minor", "0"); Constant("Update", "0");
+  Line("(* The first scalar with a combining class other than 0, and the first with a decomposition. *)");
+  Constant("FirstMark", Hexadecimal(FirstChange(class))); Constant("FirstDecomposition", Hexadecimal(FirstChange(direct)))
+END WriteEdges;
+
+(* The starters that a text cannot be cut in front of, because they can join what stands before them. *)
+PROCEDURE WriteJoining;
+VAR i, c: INTEGER; joins: ARRAY Last + 1 OF BOOLEAN;
+BEGIN
+  Begin("Joining", "Scalars of class 0 that are the second of a pair in Composition. Hangul is computed instead.", 7);
+  FOR i := 0 TO pairs - 1 DO joins[scalars[direct[order[i]]].at[1]] := TRUE END;
+  FOR c := 0 TO Last DO IF joins[c] & (class[c] = 0) THEN Row(c); Line("") END END;
+  End
+END WriteJoining;
+
+(* One row for each scalar with a place in scalars, for mappings to at most three. *)
+PROCEDURE Expansion(name, comment: STRING; place: Table);
+VAR c: INTEGER;
+BEGIN
+  Begin(name, comment, 28);
+  FOR c := 0 TO Last DO IF place[c] # None THEN Row(c); PutPadded(scalars[place[c]], 3); Line("") END END; End
+END Expansion;
+
+PROCEDURE WriteTables;
+VAR c, i: INTEGER; s, none: Scalars;
+BEGIN
+  Runs("Category", "First scalar of a run, and the general category that holds up to the next row.", category, 10);
+  Runs("Case", "First scalar of a run, and U for Uppercase, L for Lowercase or N for neither.", cased, 9);
+  Runs("Class", "First scalar of a run, and its canonical combining class.", class, 14);
+  Begin("Decomposition", "Scalar, and its full canonical decomposition. Hangul syllables are computed instead.", 35);
+  FOR c := 0 TO Last DO IF direct[c] # None THEN s := none; Expand(c, s); Row(c); PutPadded(s, 4); Line("") END END; End;
+  Begin("Composition", "First scalar, second scalar, and the primary composite of the pair.", 21);
+  FOR i := 0 TO pairs - 1 DO s := scalars[direct[order[i]]]; Row(s.at[0]); PutScalar(s.at[1]); PutScalar(order[i]); Line("") END; End;
+  WriteJoining;
+  Expansion("Fold", "Scalar, and its full default case folding, statuses C and F.", folding);
+  Expansion("FullUpper", "Scalar, and its full uppercase mapping where that is not the simple one.", fullUpper);
+  Expansion("FullLower", "Scalar, and its full lowercase mapping where that is not the simple one.", fullLower);
+  Runs("Space", "First scalar of a run, and Y if it has the property White_Space, else N.", space, 9);
+  Runs("Ignorable", "First scalar of a run, and Y if it has the property Case_Ignorable, else N.", ignorable, 9);
+  Mapping("Upper", "Scalar, and its simple uppercase mapping.", upper);
+  Mapping("Lower", "Scalar, and its simple lowercase mapping.", lower)
+END WriteTables;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(P.Argument(0, folder) = P.Ok);
+  ReadData; ReadProperties("DerivedNormalizationProps.txt"); ReadProperties("DerivedCoreProperties.txt");
+  ReadProperties("PropList.txt"); ReadSpecialCasing; CheckCased; SortPairs;
+  Line("MODULE UniText.Internal;");
+  Line("(* Generated by tests/tables. Do not edit, and do not import: this module may change in any version.");
+  Line("   Data: Unicode Character Database 16.0.0, from https://www.unicode.org/Public/16.0.0/ucd/");
+  Line("     UnicodeData.txt ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f");
+  Line("     CaseFolding.txt 6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb");
+  Line("     DerivedNormalizationProps.txt 4d4c03892dea9146d674b686e495df2d55a28d071ac474041d73518f887abddc");
+  Line("     DerivedCoreProperties.txt 39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd");
+  Line("     SpecialCasing.txt 8d5de354eef79f2395a54c9c7dcebbaf3d30fc962d0f85611ea97aa973a0c451");
+  Line("     PropList.txt 53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583");
+  Line("   The data is under the licence of Unicode, Inc. in LICENSE-UNICODE.txt.");
+  Line("   Every row of a table has the same width, counting its line break, so row i starts at i * Width. The last row has no");
+  Line("   line break. Rows are sorted. Numbers are six hexadecimal digits. 000000 fills an unused place. *)");
+  Line("CONST"); WriteEdges; WriteTables; Line("END UniText.Internal."); Flush
+RETURN 0
+END main;
+END Main.

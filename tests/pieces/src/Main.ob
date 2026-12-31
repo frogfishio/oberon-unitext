@@ -1,0 +1,270 @@
+MODULE Main;
+(* What must hold for every character and for every place where a text is cut, without any file of the Unicode Consortium.
+   No name here needs a heap, so this client also builds with --heap none. *)
+IMPORT Bytes, C := UniText.Core, U := Text.UTF8;
+
+CONST
+  Room = 256;
+  Many = 4000;            (* marks in a run that has every combining class *)
+  Sigmas = 25000;         (* in a text that asks for the final sigma again and again *)
+  Largest = 9223372036854775807;
+
+TYPE
+  Text = RECORD bytes: ARRAY Room OF BYTE; used: INTEGER END;
+
+VAR
+  pool: ARRAY 64 OF INTEGER; pooled: INTEGER;
+  random: INTEGER;
+  long, once, twice: ARRAY 4 * Sigmas + 8 OF BYTE;
+
+PROCEDURE Add(VAR t: Text; scalar: INTEGER);
+BEGIN ASSERT(U.Encode(t.bytes, t.used, scalar) = U.Ok)
+END Add;
+
+(* Convert bytes start to limit - 1 of a text, and add the result to another. *)
+PROCEDURE Append(kind: INTEGER; from: Text; start, limit: INTEGER; VAR to: Text);
+VAR part: Bytes.Range; piece: Text; i, at: INTEGER;
+BEGIN
+  part.start := start; part.count := limit - start;
+  ASSERT((C.Transform(kind, from.bytes, part, piece.bytes, piece.used, at) = C.Ok) & (at = -1));
+  ASSERT(piece.used <= 3 * part.count);
+  FOR i := 0 TO piece.used - 1 DO to.bytes[to.used + i] := piece.bytes[i] END;
+  INC(to.used, piece.used)
+END Append;
+
+PROCEDURE Convert(kind: INTEGER; from: Text; VAR to: Text);
+BEGIN to.used := 0; Append(kind, from, 0, from.used, to)
+END Convert;
+
+PROCEDURE Same(a, b: Text): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF a.used = b.used THEN WHILE (i < a.used) & (a.bytes[i] = b.bytes[i]) DO INC(i) END END
+RETURN (a.used = b.used) & (i = a.used)
+END Same;
+
+(* ---- Every character ---- *)
+
+(* Converting twice gives the same as converting once. *)
+PROCEDURE Settles(kind: INTEGER; from: Text);
+VAR first, second: Text;
+BEGIN Convert(kind, from, first); Convert(kind, first, second); ASSERT(Same(first, second))
+END Settles;
+
+PROCEDURE Forms(scalar: INTEGER);
+VAR one, nfc, nfd, folded, key, again: Text; kind: INTEGER;
+BEGIN
+  one.used := 0; Add(one, scalar);
+  FOR kind := C.NFC TO C.Lower DO Settles(kind, one) END;
+  Convert(C.NFD, one, nfd); Convert(C.NFC, one, nfc);
+  Convert(C.NFC, nfd, again); ASSERT(Same(again, nfc));
+  Convert(C.NFD, nfc, again); ASSERT(Same(again, nfd));
+  ASSERT(nfc.used <= nfd.used);
+  (* The key has at most three times as many bytes too, and the key of a key is that key. *)
+  Convert(C.Fold, nfd, folded); Convert(C.NFD, folded, key); ASSERT(key.used <= 3 * one.used);
+  Convert(C.Fold, key, folded); Convert(C.NFD, folded, again); ASSERT(Same(again, key))
+END Forms;
+
+PROCEDURE Questions(c: CHAR);
+VAR category: INTEGER;
+BEGIN
+  category := C.Category(c);
+  ASSERT(C.IsAssigned(c) = (category # C.Cn)); ASSERT(category # C.Cs);
+  ASSERT(~(C.IsUpper(c) & C.IsLower(c)));
+  IF category = C.Lu THEN ASSERT(C.IsUpper(c)) ELSIF category = C.Ll THEN ASSERT(C.IsLower(c)) END;
+  (* The line separator and the paragraph separator are the only ones of their categories. *)
+  ASSERT((category = C.Zl) = (ORD(c) = 2028H)); ASSERT((category = C.Zp) = (ORD(c) = 2029H));
+  (* What is not assigned has none of these properties. *)
+  IF category = C.Cn THEN ASSERT((C.UpperChar(c) = c) & (C.LowerChar(c) = c) & ~C.IsUpper(c) & ~C.IsLower(c) & ~C.IsSpace(c)) END
+END Questions;
+
+(* Long rows of characters that are all alike: Chinese characters, syllables, private characters, places that are not assigned. Of these a
+   sample is enough. Hangul has a test of its own. *)
+PROCEDURE Alike(scalar: INTEGER): BOOLEAN;
+RETURN (scalar >= 3400H) & (scalar < 0A000H) OR (scalar >= 0AC00H) & (scalar < 0F900H) OR (scalar >= 12000H) & (scalar < 16000H)
+    OR (scalar >= 17000H) & (scalar < 1BC00H) OR (scalar >= 1F000H) & (scalar < 2F800H) OR (scalar >= 2FA20H)
+END Alike;
+
+PROCEDURE Characters;
+VAR scalar: INTEGER;
+BEGIN
+  FOR scalar := 0 TO 10FFFFH DO
+    IF (scalar < 0D800H) OR (scalar > 0DFFFH) THEN
+      Questions(CHR(scalar));
+      IF ~Alike(scalar) OR (scalar MOD 97 = 0) OR (scalar = 10FFFFH) THEN Forms(scalar) END
+    END
+  END
+END Characters;
+
+(* All 11,172 Hangul syllables from their consonants and vowels, by chapter 3.12 of the Unicode Standard. *)
+PROCEDURE Hangul;
+VAR l, v, t, syllable: INTEGER; apart, whole, got: Text;
+BEGIN
+  syllable := 0AC00H;
+  FOR l := 1100H TO 1112H DO
+    FOR v := 1161H TO 1175H DO
+      FOR t := 11A7H TO 11C2H DO
+        apart.used := 0; Add(apart, l); Add(apart, v); IF t > 11A7H THEN Add(apart, t) END;
+        whole.used := 0; Add(whole, syllable); INC(syllable);
+        Convert(C.NFD, whole, got); ASSERT(Same(got, apart));
+        Convert(C.NFC, apart, got); ASSERT(Same(got, whole))
+      END
+    END
+  END;
+  ASSERT(syllable = 0D7A4H)
+END Hangul;
+
+(* ---- Every cut ---- *)
+
+PROCEDURE Pool(scalar: INTEGER);
+BEGIN pool[pooled] := scalar; INC(pooled)
+END Pool;
+
+(* Letters, marks of several classes, letters that join the one before, Hangul, sigmas and what stands inside words, what becomes
+   several characters, and the ends of the range. *)
+PROCEDURE FillPool;
+BEGIN
+  pooled := 0;
+  Pool(61H); Pool(41H); Pool(0E9H); Pool(1E0AH); Pool(20H); Pool(0); Pool(0DFH); Pool(130H); Pool(3A3H); Pool(3C2H); Pool(3B1H);
+  Pool(3A3H); Pool(3A3H); Pool(27H); Pool(2EH);
+  Pool(301H); Pool(300H); Pool(323H); Pool(31BH); Pool(345H); Pool(334H); Pool(344H); Pool(3099H); Pool(309AH); Pool(30ABH);
+  Pool(9C7H); Pool(9BEH); Pool(9D7H); Pool(0B47H); Pool(0B3EH); Pool(0B56H); Pool(0B57H); Pool(0DD9H); Pool(0DCFH); Pool(0DCAH);
+  Pool(1100H); Pool(1161H); Pool(11A7H); Pool(11A8H); Pool(0AC00H); Pool(0AC01H); Pool(0D7A3H); Pool(0F71H); Pool(0F73H);
+  Pool(915H); Pool(93CH); Pool(958H); Pool(1D157H); Pool(1D165H); Pool(1D16EH); Pool(1F82H); Pool(390H); Pool(0FB03H);
+  Pool(11347H); Pool(1133EH); Pool(378H); Pool(0E000H); Pool(10FFFFH)
+END FillPool;
+
+PROCEDURE Next(below: INTEGER): INTEGER;
+BEGIN random := (random * 1103515245 + 12345) MOD 2147483648
+RETURN random DIV 65536 MOD below
+END Next;
+
+(* The text may end after each of its bytes, also inside a character. Wherever LastBoundary then cuts it, the two sides converted
+   apart must give the same as the whole. *)
+PROCEDURE Cuts(kind: INTEGER; t: Text);
+VAR part, rest: Bytes.Range; end, cut, last, scalar: INTEGER; whole, joined: Text;
+BEGIN
+  Convert(kind, t, whole); last := 0; part.start := 0;
+  FOR end := 0 TO t.used DO
+    part.count := end; cut := -7;
+    ASSERT(C.LastBoundary(kind, t.bytes, part, cut) = C.Ok);
+    ASSERT((cut >= last) & (cut <= end));             (* a longer piece is never cut earlier *)
+    IF cut > last THEN
+      ASSERT(cut < end);
+      rest.start := cut; rest.count := end - cut; ASSERT(U.Next(t.bytes, rest, scalar) = U.Ok);
+      joined.used := 0; Append(kind, t, 0, cut, joined); Append(kind, t, cut, t.used, joined);
+      ASSERT(Same(joined, whole))
+    END;
+    last := cut
+  END
+END Cuts;
+
+PROCEDURE RandomCuts;
+VAR round, kind, count, i: INTEGER; t: Text;
+BEGIN
+  FillPool; random := 2026;
+  FOR round := 1 TO 2000 DO
+    t.used := 0; count := Next(9);
+    FOR i := 1 TO count DO Add(t, pool[Next(pooled)]) END;
+    FOR kind := C.NFC TO C.Lower DO Cuts(kind, t) END
+  END
+END RandomCuts;
+
+PROCEDURE CutAt(kind: INTEGER; t: Text; want: INTEGER);
+VAR part: Bytes.Range; cut: INTEGER;
+BEGIN
+  part.start := 0; part.count := t.used; cut := -7;
+  ASSERT((C.LastBoundary(kind, t.bytes, part, cut) = C.Ok) & (cut = want))
+END CutAt;
+
+(* Where exactly. The numbers are bytes, counted by hand. *)
+PROCEDURE NamedCuts;
+VAR t: Text; part: Bytes.Range; cut: INTEGER;
+BEGIN
+  t.used := 0; CutAt(C.NFC, t, 0);
+  Add(t, 61H); CutAt(C.NFC, t, 0);                      (* one letter: a mark may still follow *)
+  Add(t, 62H); CutAt(C.NFC, t, 1); CutAt(C.Fold, t, 1); CutAt(C.Upper, t, 1);
+  Add(t, 301H); CutAt(C.NFC, t, 1); CutAt(C.NFD, t, 1); CutAt(C.Fold, t, 2);
+  (* 09BE joins 09C7 in NFC, though both are of class 0. In NFD nothing joins. *)
+  t.used := 0; Add(t, 61H); Add(t, 9C7H); Add(t, 9BEH); CutAt(C.NFC, t, 1); CutAt(C.NFD, t, 4);
+  (* The vowel and the last consonant of a Hangul syllable join what is before them. *)
+  t.used := 0; Add(t, 61H); Add(t, 1100H); Add(t, 1161H); CutAt(C.NFC, t, 1); Add(t, 11A8H); CutAt(C.NFC, t, 1); CutAt(C.NFD, t, 7);
+  Add(t, 0AC00H); CutAt(C.NFC, t, 10);
+  (* Lower needs whole words, as the last sigma of a word is another one. *)
+  t.used := 0; Add(t, 61H); Add(t, 20H); Add(t, 3A3H); Add(t, 27H); Add(t, 3A3H); CutAt(C.Lower, t, 1);
+  (* Only marks: no place. Offsets count from the start of the array, not of the part. *)
+  t.used := 0; Add(t, 61H); Add(t, 301H); Add(t, 301H); part.start := 1; part.count := 4; cut := -7;
+  ASSERT((C.LastBoundary(C.NFC, t.bytes, part, cut) = C.Ok) & (cut = 1));
+  (* Bad bytes at the end are left for Transform to report. *)
+  t.used := 0; Add(t, 61H); Add(t, 62H); t.bytes[2] := 0FFH; t.bytes[3] := 0C3H; t.used := 4; CutAt(C.NFC, t, 1);
+  (* Refused: cut is as before. *)
+  cut := -7; part.start := 0; part.count := Room + 1;
+  ASSERT((C.LastBoundary(C.NFC, t.bytes, part, cut) = C.InvalidRange) & (cut = -7));
+  part.start := -1; part.count := 1;
+  ASSERT((C.LastBoundary(C.NFD, t.bytes, part, cut) = C.InvalidRange) & (cut = -7));
+  part.start := Largest; part.count := Largest;
+  ASSERT((C.LastBoundary(C.NFD, t.bytes, part, cut) = C.InvalidRange) & (cut = -7));
+  part.start := 0; part.count := 1;
+  ASSERT((C.LastBoundary(0, t.bytes, part, cut) = C.Unsupported) & (cut = -7));
+  ASSERT((C.LastBoundary(C.Lower + 1, t.bytes, part, cut) = C.Unsupported) & (cut = -7))
+END NamedCuts;
+
+(* ---- Bytes of any kind ---- *)
+
+(* Whatever the bytes are, no call stops the program, and what is accepted gives valid UTF-8 again. *)
+PROCEDURE Garbage;
+VAR round, i, kind, status, at, size, cut, damage, count: INTEGER; t, out: Text; part: Bytes.Range;
+BEGIN
+  FOR round := 1 TO 20000 DO
+    t.used := 0; count := Next(5) + 1; FOR i := 1 TO count DO Add(t, pool[Next(pooled)]) END;
+    damage := Next(3); FOR i := 1 TO damage DO t.bytes[Next(t.used)] := Next(256) END;
+    part.start := Next(t.used); part.count := t.used - part.start;
+    kind := C.NFC + Next(C.Lower); size := -7; out.used := -7;
+    status := C.Transform(kind, t.bytes, part, out.bytes, out.used, at);
+    ASSERT(status = C.Measure(kind, t.bytes, part, size, i));
+    ASSERT(at = i); ASSERT(out.used = size);
+    ASSERT(C.LastBoundary(kind, t.bytes, part, cut) = C.Ok); ASSERT((cut >= part.start) & (cut <= t.used));
+    IF status = C.Ok THEN
+      ASSERT(at = -1); part.start := 0; part.count := out.used; ASSERT(U.Validate(out.bytes, part, at) = U.Ok)
+    ELSE ASSERT((status = C.InvalidUTF8) & (at >= part.start) & (at < t.used) & (out.used = -7))
+    END
+  END
+END Garbage;
+
+(* ---- Texts that are made to take long ---- *)
+
+(* A letter and a run of all the combining marks there are, last ones first, so that every class is in it and in the wrong order. *)
+PROCEDURE EveryClass;
+VAR n, used, count, i, at, scalar, second: INTEGER; part: Bytes.Range;
+BEGIN
+  used := 0; ASSERT(U.Encode(long, used, 61H) = U.Ok); count := 0; scalar := 1E950H;
+  WHILE count < Many DO
+    IF scalar = 300H THEN scalar := 1E950H ELSIF scalar = 0E000H THEN scalar := 0D7FFH ELSE DEC(scalar) END;
+    IF C.Category(CHR(scalar)) = C.Mn THEN ASSERT(U.Encode(long, used, scalar) = U.Ok); INC(count) END
+  END;
+  part.start := 0; part.count := used;
+  ASSERT(C.Transform(C.NFD, long, part, once, n, at) = C.Ok);
+  part.count := n; ASSERT((C.Transform(C.NFD, once, part, twice, second, at) = C.Ok) & (second = n));
+  FOR i := 0 TO n - 1 DO ASSERT(once[i] = twice[i]) END;
+  ASSERT((C.Transform(C.NFC, once, part, twice, second, at) = C.Ok) & (second <= n))
+END EveryClass;
+
+(* Sigmas without a letter in front, then half the text of apostrophes. Only the last sigma is a final one, and only behind another. *)
+PROCEDURE ManySigmas;
+VAR used, i, n, at: INTEGER; part: Bytes.Range;
+BEGIN
+  used := 0;
+  FOR i := 1 TO Sigmas DO ASSERT(U.Encode(long, used, 3A3H) = U.Ok) END;
+  FOR i := 1 TO 2 * Sigmas DO ASSERT(U.Encode(long, used, 27H) = U.Ok) END;
+  part.start := 0; part.count := used;
+  ASSERT((C.Transform(C.Lower, long, part, once, n, at) = C.Ok) & (n = used));
+  FOR i := 0 TO Sigmas - 2 DO ASSERT((once[2 * i] = 0CFH) & (once[2 * i + 1] = 83H)) END;      (* 03C3 *)
+  ASSERT((once[2 * Sigmas - 2] = 0CFH) & (once[2 * Sigmas - 1] = 82H))                         (* 03C2 *)
+END ManySigmas;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  NamedCuts; RandomCuts; Garbage; Hangul; EveryClass; ManySigmas; Characters
+RETURN 0 END main;
+END Main.

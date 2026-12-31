@@ -1,0 +1,75 @@
+MODULE Main;
+(* The official conformance test:  official NormalizationTest.txt
+   The file is part of the Unicode Character Database, version 16.0.0. Every line of all its parts must hold, and every character
+   that its part 1 does not name must be its own NFC and NFD. *)
+IMPORT UniText, P := Process, C := IO.Console, Lines := IO.Files.Lines, IO, Text;
+
+CONST Rows = 19965;    (* in the file of version 16.0.0 *)
+
+VAR
+  listed: ARRAY 110000H OF BOOLEAN;   (* column 1 of part 1 *)
+  wrong: INTEGER;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(C.PrintLine(line) = IO.Ok)
+END Print;
+
+PROCEDURE Expect(right: BOOLEAN; where: STRING);
+BEGIN IF ~right THEN INC(wrong); IF wrong <= 20 THEN Print("wrong: " + where) END END
+END Expect;
+
+(* Hexadecimal scalars with blanks between them, as a text. *)
+PROCEDURE Characters(field: STRING): STRING;
+VAR text, item, rest: STRING; value, at: INTEGER; more: BOOLEAN;
+BEGIN
+  text := ""; rest := field;
+  REPEAT
+    more := Text.Cut(rest, " ", item, rest); IF ~more THEN item := rest END;
+    ASSERT(Text.ParseIntBase(item, 16, value, at) = 0); text := text + STR(CHR(value))
+  UNTIL ~more
+RETURN text
+END Characters;
+
+(* What the head of the file asks for: c2 = NFC(c1) = NFC(c2) = NFC(c3), c4 = NFC(c4) = NFC(c5), c3 = NFD(c1) = NFD(c2) = NFD(c3)
+   and c5 = NFD(c4) = NFD(c5). *)
+PROCEDURE Rules(path: STRING);
+VAR r: Lines.Reader; line, field, rest, where: STRING; c: ARRAY 6 OF STRING; i, rows, part: INTEGER;
+BEGIN
+  ASSERT(Lines.Open(r, path) = IO.Ok); part := -1; rows := 0;
+  WHILE Lines.NextText(r, line) DO
+    IF Text.StartsWith(line, "@Part") THEN part := ORD(line[5]) - ORD("0")
+    ELSIF (LEN(line) > 0) & (line[0] # "#") THEN
+      INC(rows); rest := line; where := "line " + Text.FromInt(Lines.Number(r));
+      FOR i := 1 TO 5 DO ASSERT(Text.Cut(rest, ";", field, rest)); c[i] := Characters(field) END;
+      IF part = 1 THEN ASSERT(LEN(c[1]) = 1); listed[ORD(c[1][0])] := TRUE END;
+      FOR i := 1 TO 3 DO Expect((UniText.NFC(c[i]) = c[2]) & (UniText.NFD(c[i]) = c[3]), where) END;
+      FOR i := 4 TO 5 DO Expect((UniText.NFC(c[i]) = c[4]) & (UniText.NFD(c[i]) = c[5]), where) END
+    END
+  END;
+  ASSERT(Lines.Status(r) = Lines.End); ASSERT(Lines.Close(r) = IO.Ok); ASSERT((rows = Rows) & (part = 5));
+  Print(Text.FromInt(rows) + " lines")
+END Rules;
+
+PROCEDURE NotListed;
+VAR i, count: INTEGER; one: STRING;
+BEGIN
+  count := 0;
+  FOR i := 0 TO 10FFFFH DO
+    IF ((i < 0D800H) OR (i > 0DFFFH)) & ~listed[i] THEN
+      INC(count); one := STR(CHR(i)); Expect((UniText.NFC(one) = one) & (UniText.NFD(one) = one), "scalar " + Text.FromIntBase(i, 16))
+    END
+  END;
+  Print(Text.FromInt(count) + " characters that part 1 does not name")
+END NotListed;
+
+PROCEDURE main(): INTEGER;
+VAR path: STRING; result: INTEGER;
+BEGIN
+  ASSERT(UniText.Version() = "16.0.0"); result := 2;
+  IF P.ArgumentCount() # 1 THEN Print("usage: official NormalizationTest.txt")
+  ELSE
+    ASSERT(P.Argument(0, path) = P.Ok); Rules(path); NotListed;
+    Print(Text.FromInt(wrong) + " wrong"); result := ORD(wrong # 0)
+  END
+RETURN result END main;
+END Main.

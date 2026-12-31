@@ -1,0 +1,329 @@
+MODULE Reference;
+(* A second reading of the Unicode 16.0.0 files, written from Unicode Standard Annex 15 and
+   chapter 3 of the Standard. It keeps every property in an array with a place for each scalar,
+   stores whole texts, sorts them and composes them step by step, which is not how the library
+   works. It shares nothing with the library or with tests/tables. *)
+IMPORT Lines := IO.Files.Lines, IO, Text, T := Twister;
+
+CONST
+  Count* = 110000H; Most* = 4096;
+  NFC* = 0; NFD* = 1; Fold* = 2; Key* = 3; Upper* = 4; Lower* = 5;
+  FirstSyllable = 0AC00H; LastSyllable = 0D7A3H;
+
+TYPE
+  String* = RECORD count*: INTEGER; at*: ARRAY Most OF INTEGER END;
+  List = RECORD count: INTEGER; at: ARRAY 60000 OF INTEGER END;
+  Table = ARRAY Count OF INTEGER;
+
+VAR
+  category*, class*, upper*, lower*: Table;            (* category is first letter * 256 + second *)
+  isUpper*, isLower*, isSpace*, excluded, isCased, ignorable, joined: ARRAY Count OF BOOLEAN;
+  one, two, foldAt, foldCount: Table;                  (* a decomposition in one step; two = -1 if it is one scalar *)
+  folded: ARRAY 8192 OF INTEGER; foldUsed: INTEGER;
+  special: ARRAY 256 OF RECORD c: INTEGER; low, up: String END; specials: INTEGER;    (* SpecialCasing.txt, without conditions *)
+  firstPair, nextPair: Table;                          (* the pairs that start with a scalar, by their composite *)
+  marks, parts, cased, jamo, paired: List;             (* for Random, in the order of the files *)
+
+(* ---- reading ---- *)
+
+PROCEDURE Add*(VAR s: String; c: INTEGER);
+BEGIN s.at[s.count] := c; INC(s.count)
+END Add;
+
+PROCEDURE Put(VAR list: List; c: INTEGER);
+BEGIN list.at[list.count] := c; INC(list.count)
+END Put;
+
+(* The number in base 16 or 10 that starts here. at moves behind it. *)
+PROCEDURE Number(line: STRING; VAR at: INTEGER; base: INTEGER): INTEGER;
+VAR value, d, start: INTEGER; more: BOOLEAN;
+BEGIN
+  value := 0; start := at; more := TRUE;
+  WHILE more & (at < LEN(line)) DO
+    d := ORD(line[at]) - 48; IF d >= 17 THEN d := d - 7 END;
+    more := (d >= 0) & (d < base) & ((line[at] <= "9") OR (line[at] >= "A"));
+    IF more THEN value := value * base + d; INC(at) END
+  END;
+  ASSERT(at > start)
+RETURN value
+END Number;
+
+(* Field number n of a line, counted from 0, without blanks around it. *)
+PROCEDURE Field(line: STRING; n: INTEGER): STRING;
+VAR i, start: INTEGER; s: STRING;
+BEGIN
+  i := 0; WHILE n > 0 DO WHILE line[i] # ";" DO INC(i) END; INC(i); DEC(n) END;
+  start := i; WHILE (i < LEN(line)) & (line[i] # ";") & (line[i] # "#") DO INC(i) END;
+  ASSERT(Text.Substr(line, start, i - start, s))
+RETURN Text.Trim(s)
+END Field;
+
+(* All the numbers of a field with blanks between them. *)
+PROCEDURE Scalars*(field: STRING; VAR s: String);
+VAR at: INTEGER;
+BEGIN s.count := 0; at := 0; WHILE at < LEN(field) DO Add(s, Number(field, at, 16)); INC(at) END
+END Scalars;
+
+PROCEDURE Next(VAR r: Lines.Reader; VAR line: STRING): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN
+  REPEAT found := Lines.NextText(r, line) UNTIL ~found OR (LEN(line) > 0) & (line[0] # "#") & (line[0] # "@");
+  IF ~found THEN ASSERT(Lines.Status(r) = Lines.End); ASSERT(Lines.Close(r) = IO.Ok) END
+RETURN found
+END Next;
+
+PROCEDURE ReadCharacters(path: STRING);
+VAR r: Lines.Reader; line, name, text: STRING; c, x, start, at: INTEGER; s: String;
+BEGIN
+  ASSERT(Lines.Open(r, path) = IO.Ok); start := 0;
+  WHILE Next(r, line) DO
+    at := 0; c := Number(line, at, 16); name := Field(line, 1); IF ~Text.EndsWith(name, "Last>") THEN start := c END;
+    text := Field(line, 2); FOR x := start TO c DO category[x] := ORD(text[0]) * 256 + ORD(text[1]) END;
+    at := 0; class[c] := Number(Field(line, 3), at, 10); IF class[c] > 0 THEN Put(marks, c) END;
+    text := Field(line, 5);
+    IF (LEN(text) > 0) & (text[0] # "<") THEN
+      Scalars(text, s); ASSERT(s.count <= 2); one[c] := s.at[0]; Put(parts, one[c]);
+      IF s.count = 2 THEN two[c] := s.at[1]; Put(parts, two[c]) END
+    END;
+    at := 0; text := Field(line, 12); IF LEN(text) > 0 THEN upper[c] := Number(text, at, 16) END;
+    at := 0; text := Field(line, 13); IF LEN(text) > 0 THEN lower[c] := Number(text, at, 16) END
+  END
+END ReadCharacters;
+
+PROCEDURE ReadFolding(path: STRING);
+VAR r: Lines.Reader; line, status: STRING; c, i, at: INTEGER; s: String;
+BEGIN
+  ASSERT(Lines.Open(r, path) = IO.Ok);
+  WHILE Next(r, line) DO
+    status := Field(line, 1);
+    IF (status = "C") OR (status = "F") THEN
+      at := 0; c := Number(line, at, 16); Put(cased, c); Scalars(Field(line, 2), s);
+      foldAt[c] := foldUsed; foldCount[c] := s.count;
+      FOR i := 0 TO s.count - 1 DO folded[foldUsed] := s.at[i]; INC(foldUsed) END
+    END
+  END
+END ReadFolding;
+
+PROCEDURE ReadProperties(path: STRING);
+VAR r: Lines.Reader; line, name: STRING; from, to, c, at: INTEGER;
+BEGIN
+  ASSERT(Lines.Open(r, path) = IO.Ok);
+  WHILE Next(r, line) DO
+    at := 0; from := Number(line, at, 16); to := from; IF line[at] = "." THEN INC(at, 2); to := Number(line, at, 16) END;
+    name := Field(line, 1);
+    FOR c := from TO to DO
+      IF name = "Uppercase" THEN isUpper[c] := TRUE ELSIF name = "Lowercase" THEN isLower[c] := TRUE
+      ELSIF name = "White_Space" THEN isSpace[c] := TRUE ELSIF name = "Cased" THEN isCased[c] := TRUE
+      ELSIF name = "Case_Ignorable" THEN ignorable[c] := TRUE
+      ELSIF name = "Full_Composition_Exclusion" THEN excluded[c] := TRUE
+      END
+    END
+  END
+END ReadProperties;
+
+(* The lines that hold for every text and every language. *)
+PROCEDURE ReadSpecial(path: STRING);
+VAR r: Lines.Reader; line: STRING; at, i, fields: INTEGER;
+BEGIN
+  ASSERT(Lines.Open(r, path) = IO.Ok);
+  WHILE Next(r, line) DO
+    fields := 0; i := 0; WHILE (i < LEN(line)) & (line[i] # "#") DO IF line[i] = ";" THEN INC(fields) END; INC(i) END;
+    IF fields = 4 THEN
+      at := 0; special[specials].c := Number(line, at, 16);
+      Scalars(Field(line, 1), special[specials].low); Scalars(Field(line, 3), special[specials].up); INC(specials)
+    END
+  END
+END ReadSpecial;
+
+PROCEDURE AddPair(c: INTEGER);
+BEGIN IF (two[c] >= 0) & ~excluded[c] THEN Put(paired, c); nextPair[c] := firstPair[one[c]]; firstPair[one[c]] := c; joined[two[c]] := TRUE END
+END AddPair;
+
+(* Read the six files in a folder. Before any other call here. *)
+PROCEDURE Read*(folder: STRING);
+VAR c, t, i, direct: INTEGER; steps: List;
+BEGIN
+  FOR c := 0 TO Count - 1 DO
+    category[c] := ORD("C") * 256 + ORD("n"); upper[c] := c; lower[c] := c; one[c] := -1; two[c] := -1; firstPair[c] := -1
+  END;
+  ReadCharacters(folder + "/UnicodeData.txt"); ReadFolding(folder + "/CaseFolding.txt");
+  ReadProperties(folder + "/DerivedCoreProperties.txt"); ReadProperties(folder + "/DerivedNormalizationProps.txt");
+  ReadProperties(folder + "/PropList.txt"); ReadSpecial(folder + "/SpecialCasing.txt");
+  FOR c := 0 TO Count - 1 DO IF one[c] >= 0 THEN Put(steps, c) END; IF upper[c] # c THEN Put(cased, c) END END;
+  (* Hangul one step at a time, as LV + T or L + V. Chapter 3.12. *)
+  FOR c := FirstSyllable TO LastSyllable DO
+    t := (c - FirstSyllable) MOD 28;
+    IF t > 0 THEN one[c] := c - t; two[c] := 11A7H + t
+    ELSE one[c] := 1100H + (c - FirstSyllable) DIV 588; two[c] := 1161H + (c - FirstSyllable) MOD 588 DIV 28
+    END;
+    Put(steps, c); Put(parts, one[c]); Put(parts, two[c])
+  END;
+  FOR i := 0 TO steps.count - 1 DO Put(parts, steps.at[i]); AddPair(steps.at[i]) END;
+  FOR c := 1100H TO 1112H DO Put(jamo, c) END; FOR c := 1161H TO 1175H DO Put(jamo, c) END;
+  FOR c := 11A7H TO 11C2H DO Put(jamo, c) END
+END Read;
+
+(* ---- forms ---- *)
+
+PROCEDURE Split(c: INTEGER; VAR out: String);
+BEGIN
+  IF one[c] >= 0 THEN Split(one[c], out); IF two[c] >= 0 THEN Split(two[c], out) END ELSE Add(out, c) END
+END Split;
+
+PROCEDURE Decompose(s: String; VAR out: String);
+VAR i, k, c: INTEGER;
+BEGIN
+  out.count := 0; FOR i := 0 TO s.count - 1 DO Split(s.at[i], out) END;
+  (* Each mark moves left past the marks of a higher class. *)
+  FOR i := 1 TO out.count - 1 DO
+    c := out.at[i]; k := i;
+    IF class[c] > 0 THEN WHILE (k > 0) & (class[out.at[k - 1]] > class[c]) DO out.at[k] := out.at[k - 1]; DEC(k) END END;
+    out.at[k] := c
+  END
+END Decompose;
+
+PROCEDURE Compose(d: String; VAR out: String);
+VAR i, c, starter, whole: INTEGER;
+BEGIN
+  out.count := 0; starter := -1;
+  FOR i := 0 TO d.count - 1 DO
+    c := d.at[i]; whole := -1;
+    IF starter >= 0 THEN
+      IF (out.count - 1 = starter) OR (class[out.at[out.count - 1]] < class[c]) THEN      (* not blocked *)
+        whole := firstPair[out.at[starter]]; WHILE (whole >= 0) & (two[whole] # c) DO whole := nextPair[whole] END
+      END
+    END;
+    IF whole >= 0 THEN out.at[starter] := whole
+    ELSE Add(out, c); IF class[c] = 0 THEN starter := out.count - 1 END
+    END
+  END
+END Compose;
+
+PROCEDURE FoldAll(s: String; VAR out: String);
+VAR i, k, c: INTEGER;
+BEGIN
+  out.count := 0;
+  FOR i := 0 TO s.count - 1 DO
+    c := s.at[i]; IF foldCount[c] = 0 THEN Add(out, c) END;
+    FOR k := 0 TO foldCount[c] - 1 DO Add(out, folded[foldAt[c] + k]) END
+  END
+END FoldAll;
+
+PROCEDURE Special(c: INTEGER): INTEGER;
+VAR i, found: INTEGER;
+BEGIN found := -1; FOR i := 0 TO specials - 1 DO IF special[i].c = c THEN found := i END END
+RETURN found
+END Special;
+
+PROCEDURE AddAll(VAR out: String; more: String);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO more.count - 1 DO Add(out, more.at[i]) END
+END AddAll;
+
+PROCEDURE UpperAll(s: String; VAR out: String);
+VAR i, k: INTEGER;
+BEGIN
+  out.count := 0;
+  FOR i := 0 TO s.count - 1 DO k := Special(s.at[i]); IF k >= 0 THEN AddAll(out, special[k].up) ELSE Add(out, upper[s.at[i]]) END END
+END UpperAll;
+
+(* Whether the first character that is not ignorable or is cased, from place i on in steps of step, is cased. *)
+PROCEDURE Meets(s: String; i, step: INTEGER): BOOLEAN;
+BEGIN WHILE (i >= 0) & (i < s.count) & ignorable[s.at[i]] & ~isCased[s.at[i]] DO INC(i, step) END
+RETURN (i >= 0) & (i < s.count) & isCased[s.at[i]]
+END Meets;
+
+(* Final_Sigma, table 3-17: a cased letter before it and none after it, where ignorable characters between do not count. *)
+PROCEDURE LowerAll(s: String; VAR out: String);
+VAR i, k: INTEGER;
+BEGIN
+  out.count := 0;
+  FOR i := 0 TO s.count - 1 DO
+    k := Special(s.at[i]);
+    IF (s.at[i] = 3A3H) & Meets(s, i - 1, -1) & ~Meets(s, i + 1, 1) THEN Add(out, 3C2H)
+    ELSIF k >= 0 THEN AddAll(out, special[k].low) ELSE Add(out, lower[s.at[i]])
+    END
+  END
+END LowerAll;
+
+PROCEDURE Transform*(kind: INTEGER; s: String; VAR out: String);
+VAR step, more: String;
+BEGIN
+  CASE kind OF
+    NFC: Decompose(s, step); Compose(step, out)
+  | NFD: Decompose(s, out)
+  | Fold: FoldAll(s, out)
+  | Key: Decompose(s, step); FoldAll(step, more); Decompose(more, out)
+  | Upper: UpperAll(s, out)
+  | Lower: LowerAll(s, out)
+  END
+END Transform;
+
+(* Whether a text can be cut in front of this scalar, whatever stands before it. The library also keeps the few characters between the last
+   modern vowel and the first modern last consonant of Hangul with what is before them, which is safe. *)
+PROCEDURE CanCut*(kind, c: INTEGER): BOOLEAN;
+VAR first: INTEGER; free: BOOLEAN;
+BEGIN
+  first := c; WHILE one[first] >= 0 DO first := one[first] END;
+  CASE kind OF
+    NFC: free := (class[first] = 0) & ~joined[first] & ((first < 1161H) OR (first > 11C2H))
+  | NFD: free := class[first] = 0
+  | Lower: free := ~isCased[c] & ~ignorable[c]
+  END
+RETURN free
+END CanCut;
+
+(* ---- random hard cases ---- *)
+
+PROCEDURE Pick(VAR rnd: T.State; list: List): INTEGER;
+BEGIN RETURN list.at[T.Range(rnd, 0, list.count)]
+END Pick;
+
+(* A cased letter and then 500 different marks. *)
+PROCEDURE RandomRun*(VAR rnd: T.State; VAR s: String);
+VAR pool: List; i, k: INTEGER;
+BEGIN
+  s.count := 0; Add(s, Pick(rnd, cased)); pool := marks;
+  FOR i := 0 TO 499 DO k := T.Range(rnd, 0, pool.count); Add(s, pool.at[k]); DEC(pool.count); pool.at[k] := pool.at[pool.count] END
+END RandomRun;
+
+PROCEDURE PairCount*(): INTEGER;
+BEGIN RETURN paired.count
+END PairCount;
+
+(* A pair that composes. *)
+PROCEDURE Pair*(i: INTEGER; VAR s: String);
+BEGIN s.count := 0; Add(s, one[paired.at[i]]); Add(s, two[paired.at[i]])
+END Pair;
+
+(* Up to twelve scalars, mostly marks and parts of decompositions. *)
+PROCEDURE RandomMix*(VAR rnd: T.State; VAR s: String);
+VAR pool: ARRAY 12 OF INTEGER; i, count: INTEGER; x: REAL;
+BEGIN
+  count := T.Range(rnd, 1, 13); s.count := 0;
+  FOR i := 0 TO count - 1 DO
+    x := T.Fraction(rnd) * 19.0;
+    IF x < 6.0 THEN pool[i] := 0 ELSIF x < 11.0 THEN pool[i] := 1 ELSIF x < 15.0 THEN pool[i] := 2
+    ELSIF x < 17.0 THEN pool[i] := 3 ELSIF x < 18.0 THEN pool[i] := 4 ELSE pool[i] := 5
+    END
+  END;
+  FOR i := 0 TO count - 1 DO
+    CASE pool[i] OF
+      0: Add(s, Pick(rnd, marks)) | 1: Add(s, Pick(rnd, parts)) | 2: Add(s, Pick(rnd, cased)) | 3: Add(s, Pick(rnd, jamo))
+    | 4: Add(s, T.Range(rnd, 20H, 7FH)) | 5: Add(s, T.Range(rnd, FirstSyllable, LastSyllable + 1))
+    END
+  END
+END RandomMix;
+
+(* Words with a sigma: up to ten scalars, half of them a sigma, the others letters, marks, an apostrophe, a full stop or a blank. *)
+PROCEDURE RandomSigma*(VAR rnd: T.State; VAR s: String);
+VAR i, count: INTEGER;
+BEGIN
+  count := T.Range(rnd, 1, 11); s.count := 0;
+  FOR i := 1 TO count DO
+    CASE T.Range(rnd, 0, 10) OF
+      0..4: Add(s, 3A3H) | 5: Add(s, Pick(rnd, cased)) | 6: Add(s, Pick(rnd, marks)) | 7: Add(s, 27H) | 8: Add(s, 2EH) | 9: Add(s, 20H)
+    END
+  END
+END RandomSigma;
+END Reference.

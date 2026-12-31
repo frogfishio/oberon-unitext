@@ -1,0 +1,27 @@
+MODULE Main;
+(* Compare and look up names that people typed in different ways. *)
+IMPORT UniText, IO, IO.Console;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR stored, typed: STRING;
+BEGIN
+  stored := "Andr\u{E9} Strau\u{DF}";       (* e with acute as one character *)
+  typed := "ANDRE\u{301} STRAUSS";          (* E, and behind it a combining acute *)
+  IF stored # typed THEN Say("Not the same characters") END;
+  IF UniText.EqualFold(stored, typed) THEN Say("but the same name.") END;
+
+  (* Names that match have the same key, so a key can index a table. *)
+  IF UniText.CaselessKey(stored) = UniText.CaselessKey(typed) THEN Say("One key for both.") END;
+
+  (* Store text in one form: NFC joins the letter and its accent. *)
+  typed := UniText.NFC(typed);
+  Say(UniText.Upper(stored) + ", " + UniText.Lower(typed));
+
+  IF UniText.IsLetter(stored[4]) & UniText.IsLower(stored[4]) THEN Say("A lowercase letter.") END;
+  IF UniText.Category("+") = UniText.Sm THEN Say("A mathematical symbol, by Unicode " + UniText.Version()) END
+RETURN 0 END main;
+END Main.

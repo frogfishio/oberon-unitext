@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/unitext"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Normalizes text to NFC or NFD, compares it without regard to case, maps its case and classifies characters. Implements these parts of the Unicode® Standard, version 16.0.0."
+keywords = ["oberon", "oberon-07z", "unicode", "utf-8", "normalization", "case-folding", "text"]
+readme = "README.md"
+license = "MIT AND Unicode-3.0"
+license-files = ["LICENSE", "LICENSE-UNICODE.txt"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE", "LICENSE-UNICODE.txt"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

@@ -1,0 +1,22 @@
+MODULE Main;
+(* oracle DATA_FOLDER                  writes tests/core/src/Vectors.ob to standard output
+   oracle DATA_FOLDER sums             writes tests/every/src/Sums.ob to standard output
+   oracle DATA_FOLDER compare [SEED]   compares the library with Reference: every character, and thousands of random texts
+   The folder holds the seven files of the Unicode Character Database, version 16.0.0, that README.md names with their SHA-256. *)
+IMPORT Compare, Writer, R := Reference, P := Process, C := IO.Console, IO, Text;
+
+PROCEDURE main(): INTEGER;
+VAR folder, word, seed: STRING; number, at, count, result: INTEGER;
+BEGIN
+  count := P.ArgumentCount(); number := 2026; result := 0; word := ""; seed := "2026";
+  IF count > 0 THEN ASSERT(P.Argument(0, folder) = P.Ok) END;
+  IF count > 1 THEN ASSERT(P.Argument(1, word) = P.Ok) END;
+  IF count > 2 THEN ASSERT(P.Argument(2, seed) = P.Ok) END;
+  IF (count = 0) OR (count > 1) & (word # "compare") & (word # "sums") OR (Text.ParseInt(seed, number, at) # 0) THEN
+    ASSERT(C.ErrorLine("usage: oracle DATA_FOLDER [sums | compare [SEED]]") = IO.Ok); result := 2
+  ELSE
+    R.Read(folder);
+    IF count = 1 THEN Writer.Run(folder) ELSIF word = "sums" THEN Writer.Sums ELSE result := ORD(Compare.Run(number) # 0) END
+  END
+RETURN result END main;
+END Main.

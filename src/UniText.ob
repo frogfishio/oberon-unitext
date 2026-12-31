@@ -1,0 +1,262 @@
+(** Unicode 16.0.0 text: normal forms, comparison without regard to case, uppercase and lowercase, and questions about characters. Every call
+    takes and gives plain values, and none can fail on any STRING. `UniText.Core` does the same on arrays without a heap. *)
+MODULE UniText;
+IMPORT Bytes, Text, C := UniText.Core;
+
+CONST
+  (* General categories, for Category. *)
+  (** Category Lu. Uppercase letter. *)
+  Lu* = C.Lu;
+  (** Category Ll. Lowercase letter. *)
+  Ll* = C.Ll;
+  (** Category Lt. Titlecase letter: one character for two letters, the first of them uppercase. *)
+  Lt* = C.Lt;
+  (** Category Lm. Modifier letter. *)
+  Lm* = C.Lm;
+  (** Category Lo. Other letter, such as a Chinese character or a Hebrew letter. *)
+  Lo* = C.Lo;
+  (** Category Mn. Mark without a width of its own, such as a combining accent. *)
+  Mn* = C.Mn;
+  (** Category Mc. Mark with a width of its own. *)
+  Mc* = C.Mc;
+  (** Category Me. Mark that encloses a character. *)
+  Me* = C.Me;
+  (** Category Nd. Decimal digit of any script. *)
+  Nd* = C.Nd;
+  (** Category Nl. Number that is a letter, such as a Roman numeral. *)
+  Nl* = C.Nl;
+  (** Category No. Other number, such as a fraction or a superscript digit. *)
+  No* = C.No;
+  (** Category Pc. Connecting punctuation, such as the low line. *)
+  Pc* = C.Pc;
+  (** Category Pd. Dash. *)
+  Pd* = C.Pd;
+  (** Category Ps. Opening bracket. *)
+  Ps* = C.Ps;
+  (** Category Pe. Closing bracket. *)
+  Pe* = C.Pe;
+  (** Category Pi. Opening quotation mark. *)
+  Pi* = C.Pi;
+  (** Category Pf. Closing quotation mark. *)
+  Pf* = C.Pf;
+  (** Category Po. Other punctuation. *)
+  Po* = C.Po;
+  (** Category Sm. Mathematical symbol. *)
+  Sm* = C.Sm;
+  (** Category Sc. Currency sign. *)
+  Sc* = C.Sc;
+  (** Category Sk. Modifier symbol, such as an accent that stands alone. *)
+  Sk* = C.Sk;
+  (** Category So. Other symbol. *)
+  So* = C.So;
+  (** Category Zs. Space. *)
+  Zs* = C.Zs;
+  (** Category Zl. Line separator, only U+2028. *)
+  Zl* = C.Zl;
+  (** Category Zp. Paragraph separator, only U+2029. *)
+  Zp* = C.Zp;
+  (** Category Cc. Control, such as tab and line feed. *)
+  Cc* = C.Cc;
+  (** Category Cf. Format character, which is not seen, such as the soft hyphen. *)
+  Cf* = C.Cf;
+  (** Category Cs. Surrogate. No CHAR has this category, because a CHAR is never a surrogate. *)
+  Cs* = C.Cs;
+  (** Category Co. Private use. *)
+  Co* = C.Co;
+  (** Category Cn. Not assigned to a character in this version of Unicode. *)
+  Cn* = C.Cn;
+
+(* Call Use with a new array of at least size bytes, then free it. A pointer cannot have an open array as its target,
+   so there is one record for each power of four. The Storage module would be simpler, but a program that imports it,
+   even through this package, cannot also import IO.Directories or anything else outside Storage's short list.
+   A failed ASSERT means that memory ran out, as for any STRING operation, or that size is above 1 TiB. *)
+PROCEDURE WithArray(size, kind: INTEGER; loaded: BOOLEAN; src: ARRAY OF BYTE; VAR text: STRING);
+VAR
+  b0: POINTER TO RECORD data: ARRAY 100H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b1: POINTER TO RECORD data: ARRAY 400H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b2: POINTER TO RECORD data: ARRAY 1000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b3: POINTER TO RECORD data: ARRAY 4000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b4: POINTER TO RECORD data: ARRAY 10000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b5: POINTER TO RECORD data: ARRAY 40000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b6: POINTER TO RECORD data: ARRAY 100000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b7: POINTER TO RECORD data: ARRAY 400000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b8: POINTER TO RECORD data: ARRAY 1000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b9: POINTER TO RECORD data: ARRAY 4000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b10: POINTER TO RECORD data: ARRAY 10000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b11: POINTER TO RECORD data: ARRAY 40000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b12: POINTER TO RECORD data: ARRAY 100000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b13: POINTER TO RECORD data: ARRAY 400000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b14: POINTER TO RECORD data: ARRAY 1000000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b15: POINTER TO RECORD data: ARRAY 4000000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+  b16: POINTER TO RECORD data: ARRAY 10000000000H OF BYTE END;   (* LIMITS.md#sizes-of-room *)
+
+  (* The first array takes the source. The second, from a nested call, takes the result. *)
+  PROCEDURE Use(VAR dst: ARRAY OF BYTE);
+  VAR part: Bytes.Range; n, at: INTEGER;
+  BEGIN
+    part.start := 0;
+    IF ~loaded THEN
+      dst := Text.Encode(text); part.count := size;
+      ASSERT(C.Measure(kind, dst, part, n, at) = C.Ok);
+      WithArray(n, kind, TRUE, dst, text)
+    ELSE
+      part.count := Text.UTF8Length(text);
+      ASSERT(C.Transform(kind, src, part, dst, n, at) = C.Ok);
+      part.count := n;
+      ASSERT(Text.DecodeField(dst, part, text, at) = 0)
+    END
+  END Use;
+
+BEGIN
+  IF size <= 100H THEN NEW(b0); ASSERT(b0 # NIL); Use(b0.data); FREE(b0)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 400H THEN NEW(b1); ASSERT(b1 # NIL); Use(b1.data); FREE(b1)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 1000H THEN NEW(b2); ASSERT(b2 # NIL); Use(b2.data); FREE(b2)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 4000H THEN NEW(b3); ASSERT(b3 # NIL); Use(b3.data); FREE(b3)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 10000H THEN NEW(b4); ASSERT(b4 # NIL); Use(b4.data); FREE(b4)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 40000H THEN NEW(b5); ASSERT(b5 # NIL); Use(b5.data); FREE(b5)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 100000H THEN NEW(b6); ASSERT(b6 # NIL); Use(b6.data); FREE(b6)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 400000H THEN NEW(b7); ASSERT(b7 # NIL); Use(b7.data); FREE(b7)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 1000000H THEN NEW(b8); ASSERT(b8 # NIL); Use(b8.data); FREE(b8)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 4000000H THEN NEW(b9); ASSERT(b9 # NIL); Use(b9.data); FREE(b9)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 10000000H THEN NEW(b10); ASSERT(b10 # NIL); Use(b10.data); FREE(b10)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 40000000H THEN NEW(b11); ASSERT(b11 # NIL); Use(b11.data); FREE(b11)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 100000000H THEN NEW(b12); ASSERT(b12 # NIL); Use(b12.data); FREE(b12)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 400000000H THEN NEW(b13); ASSERT(b13 # NIL); Use(b13.data); FREE(b13)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 1000000000H THEN NEW(b14); ASSERT(b14 # NIL); Use(b14.data); FREE(b14)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 4000000000H THEN NEW(b15); ASSERT(b15 # NIL); Use(b15.data); FREE(b15)   (* LIMITS.md#sizes-of-room *)
+  ELSIF size <= 10000000000H THEN NEW(b16); ASSERT(b16 # NIL); Use(b16.data); FREE(b16)   (* LIMITS.md#sizes-of-room *)
+  ELSE ASSERT(FALSE)
+  END
+END WithArray;
+
+PROCEDURE Transform(kind: INTEGER; s: STRING): STRING;
+VAR text: STRING; none: ARRAY 1 OF BYTE;
+BEGIN
+  text := s;
+  IF LEN(s) > 0 THEN WithArray(Text.UTF8Length(s), kind, FALSE, none, text) END
+RETURN text
+END Transform;
+
+(** The version of the Unicode Standard whose data this library has, "16.0.0". Store it beside keys and normalized text that you keep:
+    another version can give other results for characters that are new in it. *)
+PROCEDURE Version*(): STRING;
+RETURN Text.FromInt(C.VersionMajor) + "." + Text.FromInt(C.VersionMinor) + "." + Text.FromInt(C.VersionUpdate)
+END Version;
+
+(* ---- Normalization ---- *)
+
+(** Normalization Form C: accents joined to their letters where possible, the usual form for text that is stored or sent. *)
+PROCEDURE NFC*(s: STRING): STRING;
+RETURN Transform(C.NFC, s)
+END NFC;
+
+(** Normalization Form D: accents taken apart from their letters and put in canonical order. *)
+PROCEDURE NFD*(s: STRING): STRING;
+RETURN Transform(C.NFD, s)
+END NFD;
+
+(** Whether two texts are canonically equivalent: the same text, however its accents are encoded. Case counts. *)
+PROCEDURE Equivalent*(a, b: STRING): BOOLEAN;
+RETURN (a = b) OR (NFD(a) = NFD(b))
+END Equivalent;
+
+(* ---- Ignoring case ---- *)
+
+(** Full default case folding, character by character: a sharp s gives "ss". To compare texts use EqualFold or CaselessKey, which also see
+    that an accent can be encoded in two ways. The result need not be normalized. *)
+PROCEDURE Fold*(s: STRING): STRING;
+RETURN Transform(C.Fold, s)
+END Fold;
+
+(** A text that is the same for exactly those texts that EqualFold calls equal. Use it as the key of a table, not to show it to people.
+    It is NFD(Fold(NFD(s))). *)
+PROCEDURE CaselessKey*(s: STRING): STRING;
+RETURN NFD(Fold(NFD(s)))
+END CaselessKey;
+
+(** Whether two texts are the same when neither case nor the encoding of accents counts: canonical caseless matching, definition D145 of the
+    Unicode Standard. Accents themselves count. No language has rules of its own here: I matches i, and not the dotless i of Turkish. *)
+PROCEDURE EqualFold*(a, b: STRING): BOOLEAN;
+RETURN (a = b) OR (CaselessKey(a) = CaselessKey(b))
+END EqualFold;
+
+(** Full uppercase, for people to read. The result can be longer: a sharp s gives "SS". No language has rules of its own here: i gives I, in
+    Turkish text too. A Greek iota below its letter becomes a letter behind it. That comes out right only if the iota is the last of the
+    marks, as it always is in NFD and not always in NFC. So for text that can be Greek write Upper(NFD(s)), and NFC around it to join the
+    accents again. To compare texts use EqualFold. *)
+PROCEDURE Upper*(s: STRING): STRING;
+RETURN Transform(C.Upper, s)
+END Upper;
+
+(** Full lowercase, for people to read. A capital sigma at the end of a word gives the final sigma, any other the common one. No language
+    has rules of its own here: I gives i, in Turkish text too. To compare texts use EqualFold. *)
+PROCEDURE Lower*(s: STRING): STRING;
+RETURN Transform(C.Lower, s)
+END Lower;
+
+(* ---- Characters ---- *)
+
+(** The general category of a character, as one of the constants Lu, Ll, ... Cn. *)
+PROCEDURE Category*(c: CHAR): INTEGER;
+RETURN C.Category(c)
+END Category;
+
+(** Whether this version of Unicode knows the character. A later version can give another answer to any question about a character
+    that is not assigned. FALSE for the category Cn. *)
+PROCEDURE IsAssigned*(c: CHAR): BOOLEAN;
+RETURN C.IsAssigned(c)
+END IsAssigned;
+
+(** Whether the category is Lu, Ll, Lt, Lm or Lo. A combining accent is a mark and not a letter. *)
+PROCEDURE IsLetter*(c: CHAR): BOOLEAN;
+RETURN C.IsLetter(c)
+END IsLetter;
+
+(** Whether the category is Nd: a decimal digit of any script, not only 0 to 9. *)
+PROCEDURE IsDigit*(c: CHAR): BOOLEAN;
+RETURN C.IsDigit(c)
+END IsDigit;
+
+(** Whether the character has the property White_Space: tab, line feed, the space, and the spaces of other widths, those without a break
+    too. Text.ASCII.IsSpace and Text.Trim of the standard library know only those of ASCII. The zero width space is none by Unicode. *)
+PROCEDURE IsSpace*(c: CHAR): BOOLEAN;
+RETURN C.IsSpace(c)
+END IsSpace;
+
+(** Whether the character has the property Uppercase. That is more than the category Lu: Roman numerals have it too. *)
+PROCEDURE IsUpper*(c: CHAR): BOOLEAN;
+RETURN C.IsUpper(c)
+END IsUpper;
+
+(** Whether the character has the property Lowercase. That is more than the category Ll. *)
+PROCEDURE IsLower*(c: CHAR): BOOLEAN;
+RETURN C.IsLower(c)
+END IsLower;
+
+(** The one uppercase character for c, or c itself if there is none, as for a sharp s. For a text use Upper. *)
+PROCEDURE UpperChar*(c: CHAR): CHAR;
+RETURN C.UpperChar(c)
+END UpperChar;
+
+(** The one lowercase character for c, or c itself if there is none. For a text use Lower. *)
+PROCEDURE LowerChar*(c: CHAR): CHAR;
+RETURN C.LowerChar(c)
+END LowerChar;
+
+(* ---- Statuses of UniText.Core ---- *)
+
+(** A sentence for a status of UniText.Core. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    C.Ok: s := "The call did what it says."
+  | C.InvalidRange: s := "The range is not inside the source array."
+  | C.NoSpace: s := "The destination array is too short for the result. Measure tells how long it must be."
+  | C.InvalidUTF8: s := "The source is not valid UTF-8."
+  | C.Unsupported: s := "The kind of conversion is not one of the named constants."
+  ELSE s := "This is not a status of UniText.Core."
+  END
+RETURN s
+END Describe;
+END UniText.

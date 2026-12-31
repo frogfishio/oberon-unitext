@@ -1,0 +1,90 @@
+MODULE Compare;
+(* The comparison: every character alone, and thousands of random texts, must give what Reference makes of them. That is a second
+   implementation, which shares nothing with the library. *)
+IMPORT UniText, R := Reference, T := Twister, C := IO.Console, Text;
+
+VAR
+  wrong: INTEGER;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(C.PrintLine(line) = 0)
+END Print;
+
+(* The numbers of a field in hexadecimal, as text. *)
+PROCEDURE Characters(s: R.String): STRING;
+VAR i: INTEGER; text: STRING;
+BEGIN
+  text := "";
+  FOR i := 0 TO s.count - 1 DO IF s.at[i] = 0 THEN text := text + "\0" ELSE text := text + STR(CHR(s.at[i])) END END
+RETURN text
+END Characters;
+
+PROCEDURE Hex(s: STRING): STRING;
+VAR i: INTEGER; text: STRING;
+BEGIN text := ""; FOR i := 0 TO LEN(s) - 1 DO text := text + " " + Text.UpperASCII(Text.FromIntBase(ORD(s[i]), 16)) END
+RETURN text
+END Hex;
+
+PROCEDURE Expect(what, source, got, want: STRING);
+BEGIN
+  IF got # want THEN
+    INC(wrong); IF wrong <= 20 THEN Print(what + " of" + Hex(source) + ": got" + Hex(got) + ", expected" + Hex(want)) END
+  END
+END Expect;
+
+(* All six results for a text. *)
+PROCEDURE Compare(s: R.String);
+VAR text: STRING; out: R.String; kind: INTEGER;
+BEGIN
+  text := Characters(s);
+  FOR kind := R.NFC TO R.Lower DO
+    R.Transform(kind, s, out);
+    CASE kind OF
+      R.NFC: Expect("NFC", text, UniText.NFC(text), Characters(out))
+    | R.NFD: Expect("NFD", text, UniText.NFD(text), Characters(out))
+    | R.Fold: Expect("Fold", text, UniText.Fold(text), Characters(out))
+    | R.Key: Expect("CaselessKey", text, UniText.CaselessKey(text), Characters(out))
+    | R.Upper: Expect("Upper", text, UniText.Upper(text), Characters(out))
+    | R.Lower: Expect("Lower", text, UniText.Lower(text), Characters(out))
+    END
+  END
+END Compare;
+
+PROCEDURE Same(what: STRING; c: INTEGER; got, want: BOOLEAN);
+BEGIN IF got # want THEN INC(wrong); IF wrong <= 20 THEN Print(what + " of " + Text.FromInt(c)) END END
+END Same;
+
+PROCEDURE Scalars;
+VAR i, first, count: INTEGER; c: CHAR; s: R.String;
+BEGIN
+  s.count := 1; count := 0;
+  FOR i := 0 TO R.Count - 1 DO
+    IF (i < 0D800H) OR (i > 0DFFFH) THEN
+      c := CHR(i); s.at[0] := i; INC(count); first := R.category[i] DIV 256; Compare(s);
+      Same("Category", i, UniText.Category(c) = R.category[i], TRUE);
+      Same("IsLetter", i, UniText.IsLetter(c), first = ORD("L")); Same("IsSpace", i, UniText.IsSpace(c), R.isSpace[i]);
+      Same("IsDigit", i, UniText.IsDigit(c), R.category[i] = ORD("N") * 256 + ORD("d"));
+      Same("IsUpper", i, UniText.IsUpper(c), R.isUpper[i]); Same("IsLower", i, UniText.IsLower(c), R.isLower[i]);
+      Same("IsAssigned", i, UniText.IsAssigned(c), R.category[i] # ORD("C") * 256 + ORD("n"));
+      Same("UpperChar", i, ORD(UniText.UpperChar(c)) = R.upper[i], TRUE); Same("LowerChar", i, ORD(UniText.LowerChar(c)) = R.lower[i], TRUE)
+    END
+  END;
+  Print("Scalars: " + Text.FromInt(count))
+END Scalars;
+
+PROCEDURE Cases(seed: INTEGER);
+VAR rnd: T.State; s: R.String; i, count: INTEGER;
+BEGIN
+  T.Seed(rnd, seed); count := 40 + 40000;
+  FOR i := 1 TO 40 DO R.RandomRun(rnd, s); Compare(s) END;
+  FOR i := 0 TO R.PairCount() - 1 BY 7 DO R.Pair(i, s); Compare(s); INC(count) END;
+  FOR i := 1 TO 20000 DO R.RandomMix(rnd, s); Compare(s); R.RandomSigma(rnd, s); Compare(s) END;
+  Print("Texts: " + Text.FromInt(count) + ", seed " + Text.FromInt(seed))
+END Cases;
+
+(* R.Read comes first. Gives the number of differences. *)
+PROCEDURE Run*(seed: INTEGER): INTEGER;
+BEGIN wrong := 0; Scalars; Cases(seed); Print(Text.FromInt(wrong) + " wrong")
+RETURN wrong
+END Run;
+END Compare.

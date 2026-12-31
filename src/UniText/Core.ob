@@ -1,0 +1,531 @@
+(** Unicode 16.0.0 on UTF-8 in arrays of yours, and on single characters. No call here uses a heap. `UniText` does the same for STRING
+    in one call. *)
+MODULE UniText.Core;
+IMPORT Bytes, U := Text.UTF8, T := UniText.Internal;
+
+CONST
+  (** The call did what it says. *)
+  Ok* = 0;
+  (** part is not inside src. *)
+  InvalidRange* = 1;
+  (** dst is too short for the result. Measure tells how long it must be. *)
+  NoSpace* = 2;
+  (** part is not valid UTF-8. errorAt is where the first bad character begins. *)
+  InvalidUTF8* = 3;
+  (** kind is none of the constants NFC, NFD, Fold, Upper and Lower. *)
+  Unsupported* = 4;
+
+  (** A kind for Transform: Normalization Form C, accents joined to their letters where possible. *)
+  NFC* = 1;
+  (** A kind for Transform: Normalization Form D, accents taken apart and put in canonical order. *)
+  NFD* = 2;
+  (** A kind for Transform: full default case folding. The result need not be normalized. *)
+  Fold* = 3;
+  (** A kind for Transform: full uppercase, for people to read. A sharp s gives SS, so the result can be longer. Greek text with marks goes
+      through NFD first, see UniText.Upper. *)
+  Upper* = 4;
+  (** A kind for Transform: full lowercase, for people to read. A capital sigma at the end of a word gives the final sigma. *)
+  Lower* = 5;
+
+  (** The version of the Unicode Standard whose data this is: Major.Minor.Update. *)
+  VersionMajor* = T.Major;
+  (** See VersionMajor. *)
+  VersionMinor* = T.Minor;
+  (** See VersionMajor. *)
+  VersionUpdate* = T.Update;
+
+  (* General categories. Each value is the two letters of the name, as first * 256 + second. *)
+  (** Category Lu. Uppercase letter. *)
+  Lu* = 4C75H;
+  (** Category Ll. Lowercase letter. *)
+  Ll* = 4C6CH;
+  (** Category Lt. Titlecase letter: one character for two letters, the first of them uppercase. *)
+  Lt* = 4C74H;
+  (** Category Lm. Modifier letter. *)
+  Lm* = 4C6DH;
+  (** Category Lo. Other letter, such as a Chinese character or a Hebrew letter. *)
+  Lo* = 4C6FH;
+  (** Category Mn. Mark without a width of its own, such as a combining accent. *)
+  Mn* = 4D6EH;
+  (** Category Mc. Mark with a width of its own. *)
+  Mc* = 4D63H;
+  (** Category Me. Mark that encloses a character. *)
+  Me* = 4D65H;
+  (** Category Nd. Decimal digit of any script. *)
+  Nd* = 4E64H;
+  (** Category Nl. Number that is a letter, such as a Roman numeral. *)
+  Nl* = 4E6CH;
+  (** Category No. Other number, such as a fraction or a superscript digit. *)
+  No* = 4E6FH;
+  (** Category Pc. Connecting punctuation, such as the low line. *)
+  Pc* = 5063H;
+  (** Category Pd. Dash. *)
+  Pd* = 5064H;
+  (** Category Ps. Opening bracket. *)
+  Ps* = 5073H;
+  (** Category Pe. Closing bracket. *)
+  Pe* = 5065H;
+  (** Category Pi. Opening quotation mark. *)
+  Pi* = 5069H;
+  (** Category Pf. Closing quotation mark. *)
+  Pf* = 5066H;
+  (** Category Po. Other punctuation. *)
+  Po* = 506FH;
+  (** Category Sm. Mathematical symbol. *)
+  Sm* = 536DH;
+  (** Category Sc. Currency sign. *)
+  Sc* = 5363H;
+  (** Category Sk. Modifier symbol, such as an accent that stands alone. *)
+  Sk* = 536BH;
+  (** Category So. Other symbol. *)
+  So* = 536FH;
+  (** Category Zs. Space. *)
+  Zs* = 5A73H;
+  (** Category Zl. Line separator, only U+2028. *)
+  Zl* = 5A6CH;
+  (** Category Zp. Paragraph separator, only U+2029. *)
+  Zp* = 5A70H;
+  (** Category Cc. Control, such as tab and line feed. *)
+  Cc* = 4363H;
+  (** Category Cf. Format character, which is not seen, such as the soft hyphen. *)
+  Cf* = 4366H;
+  (** Category Cs. Surrogate. No CHAR has this category, because a CHAR is never a surrogate. *)
+  Cs* = 4373H;
+  (** Category Co. Private use. *)
+  Co* = 436FH;
+  (** Category Cn. Not assigned to a character in this version of Unicode. *)
+  Cn* = 436EH;
+
+  Longest = 4;  (* scalars in the longest decomposition. LIMITS.md#fixed-by-the-standard *)
+  Digits = 7;   (* width of a number and the space after it *)
+
+  (* Hangul syllables, chapter 3.12 of the Unicode Standard. *)
+  SBase = 0AC00H; LBase = 1100H; VBase = 1161H; TBase = 11A7H;         (* LIMITS.md#fixed-by-the-standard *)
+  LCount = 19; VCount = 21; TCount = 28; SCount = LCount * VCount * TCount;   (* LIMITS.md#fixed-by-the-standard *)
+
+  CapitalSigma = 3A3H; FinalSigma = 3C2H;
+
+TYPE
+  (* A place in the canonical decomposition of a text, which is never stored as a whole.
+     A copy of a cursor returns to that place. *)
+  Cursor = RECORD
+    next, limit: INTEGER;              (* unread source bytes *)
+    items: ARRAY Longest OF INTEGER;   (* decomposition of the scalar just before next *)
+    count, index: INTEGER;
+    done: BOOLEAN;
+    scalar, class: INTEGER             (* the current item, unless done *)
+  END;
+
+  (* Counts the bytes of the result, and stores them only when asked to. *)
+  Sink = RECORD used: INTEGER; store: BOOLEAN END;
+
+(* ---- Tables ---- *)
+
+PROCEDURE Number(table: ARRAY OF BYTE; at: INTEGER): INTEGER;
+VAR i, digit, value: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := at TO at + Digits - 2 DO
+    digit := table[i];
+    IF digit >= 65 THEN digit := digit - 55 ELSE digit := digit - 48 END;
+    value := value * 16 + digit
+  END
+RETURN value
+END Number;
+
+(* Offset of the last row whose first number is at most scalar, or -1 when there is none. *)
+PROCEDURE Row(table: ARRAY OF BYTE; width, scalar: INTEGER): INTEGER;
+VAR low, high, middle, at: INTEGER;
+BEGIN
+  low := 0; high := (LEN(table) + 1) DIV width;
+  WHILE low < high DO
+    middle := (low + high) DIV 2;
+    IF Number(table, middle * width) <= scalar THEN low := middle + 1 ELSE high := middle END
+  END;
+  IF low = 0 THEN at := -1 ELSE at := (low - 1) * width END
+RETURN at
+END Row;
+
+(* Offset of the row for exactly this scalar, or -1. *)
+PROCEDURE Exact(table: ARRAY OF BYTE; width, scalar: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  at := Row(table, width, scalar);
+  IF (at >= 0) & (Number(table, at) # scalar) THEN at := -1 END
+RETURN at
+END Exact;
+
+PROCEDURE Mapped(table: ARRAY OF BYTE; width, scalar: INTEGER): INTEGER;
+VAR at, result: INTEGER;
+BEGIN
+  at := Exact(table, width, scalar); result := scalar;
+  IF at >= 0 THEN result := Number(table, at + Digits) END
+RETURN result
+END Mapped;
+
+(* ---- Characters ---- *)
+
+(** The general category of a character, as one of the constants Lu, Ll, ... Cn. *)
+PROCEDURE Category*(c: CHAR): INTEGER;
+VAR at: INTEGER;
+BEGIN at := Row(T.Category, T.CategoryWidth, ORD(c)) + Digits
+RETURN T.Category[at] * 256 + T.Category[at + 1]
+END Category;
+
+(** Whether this version of Unicode knows the character. A later version can give another answer to any question about a character
+    that is not assigned. FALSE for the category Cn. *)
+PROCEDURE IsAssigned*(c: CHAR): BOOLEAN;
+RETURN Category(c) # Cn
+END IsAssigned;
+
+(** Whether the category is Lu, Ll, Lt, Lm or Lo. A combining accent is a mark and not a letter. *)
+PROCEDURE IsLetter*(c: CHAR): BOOLEAN;
+RETURN Category(c) DIV 256 = ORD("L")
+END IsLetter;
+
+(** Whether the category is Nd: a decimal digit of any script, not only 0 to 9. *)
+PROCEDURE IsDigit*(c: CHAR): BOOLEAN;
+RETURN Category(c) = Nd
+END IsDigit;
+
+(** Whether the character has the property White_Space: tab, line feed, the space, and the spaces of other widths, those without a break
+    too. Text.ASCII.IsSpace and Text.Trim of the standard library know only those of ASCII. The zero width space is none by Unicode. *)
+PROCEDURE IsSpace*(c: CHAR): BOOLEAN;
+RETURN T.Space[Row(T.Space, T.SpaceWidth, ORD(c)) + Digits] = ORD("Y")
+END IsSpace;
+
+PROCEDURE CaseOf(c: CHAR): INTEGER;
+RETURN T.Case[Row(T.Case, T.CaseWidth, ORD(c)) + Digits]
+END CaseOf;
+
+(** Whether the character has the property Uppercase. That is more than the category Lu: Roman numerals have it too. *)
+PROCEDURE IsUpper*(c: CHAR): BOOLEAN;
+RETURN CaseOf(c) = ORD("U")
+END IsUpper;
+
+(** Whether the character has the property Lowercase. That is more than the category Ll. *)
+PROCEDURE IsLower*(c: CHAR): BOOLEAN;
+RETURN CaseOf(c) = ORD("L")
+END IsLower;
+
+(** The one uppercase character for c, or c itself if there is none, as for a sharp s. For a text use Upper. *)
+PROCEDURE UpperChar*(c: CHAR): CHAR;
+RETURN CHR(Mapped(T.Upper, T.UpperWidth, ORD(c)))
+END UpperChar;
+
+(** The one lowercase character for c, or c itself if there is none. For a text use Lower. *)
+PROCEDURE LowerChar*(c: CHAR): CHAR;
+RETURN CHR(Mapped(T.Lower, T.LowerWidth, ORD(c)))
+END LowerChar;
+
+(* ---- Reading a text as its canonical decomposition ---- *)
+
+PROCEDURE ClassOf(scalar: INTEGER): INTEGER;
+VAR class: INTEGER;
+BEGIN
+  IF scalar < T.FirstMark THEN class := 0
+  ELSE class := Number(T.Class, Row(T.Class, T.ClassWidth, scalar) + Digits)
+  END
+RETURN class
+END ClassOf;
+
+(* Fill items from the row at offset at, up to the first unused place. *)
+PROCEDURE ReadItems(table: ARRAY OF BYTE; at, places: INTEGER; VAR c: Cursor);
+VAR value: INTEGER;
+BEGIN
+  c.count := 0;
+  REPEAT
+    value := Number(table, at + (c.count + 1) * Digits);
+    IF value # 0 THEN c.items[c.count] := value; INC(c.count) END
+  UNTIL (value = 0) OR (c.count = places)
+END ReadItems;
+
+PROCEDURE Decompose(scalar: INTEGER; VAR c: Cursor);
+VAR at, syllable: INTEGER;
+BEGIN
+  syllable := scalar - SBase;
+  IF (syllable >= 0) & (syllable < SCount) THEN
+    c.items[0] := LBase + syllable DIV (VCount * TCount);
+    c.items[1] := VBase + syllable MOD (VCount * TCount) DIV TCount;
+    c.items[2] := TBase + syllable MOD TCount;
+    IF c.items[2] = TBase THEN c.count := 2 ELSE c.count := 3 END
+  ELSE
+    IF scalar < T.FirstDecomposition THEN at := -1 ELSE at := Exact(T.Decomposition, T.DecompositionWidth, scalar) END;
+    IF at >= 0 THEN ReadItems(T.Decomposition, at, Longest, c)
+    ELSE c.items[0] := scalar; c.count := 1
+    END
+  END
+END Decompose;
+
+(* The source was validated before any cursor was made. *)
+PROCEDURE ReadScalar(src: ARRAY OF BYTE; VAR next: INTEGER; limit: INTEGER): INTEGER;
+VAR rest: Bytes.Range; scalar: INTEGER;
+BEGIN
+  rest.start := next; rest.count := limit - next;
+  ASSERT(U.Next(src, rest, scalar) = U.Ok);
+  next := rest.start
+RETURN scalar
+END ReadScalar;
+
+PROCEDURE Advance(src: ARRAY OF BYTE; VAR c: Cursor);
+BEGIN
+  INC(c.index);
+  IF c.index >= c.count THEN
+    c.index := 0; c.done := c.next = c.limit;
+    IF ~c.done THEN Decompose(ReadScalar(src, c.next, c.limit), c) END
+  END;
+  IF ~c.done THEN c.scalar := c.items[c.index]; c.class := ClassOf(c.scalar) END
+END Advance;
+
+(* ---- Writing ---- *)
+
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; VAR out: Sink; scalar: INTEGER);
+BEGIN
+  IF out.store THEN ASSERT(U.Encode(dst, out.used, scalar) = U.Ok)
+  ELSE INC(out.used, U.Width(scalar))
+  END
+END Put;
+
+(* ---- Normalization ---- *)
+
+(* Replace first by the primary composite of the pair, if there is one. *)
+PROCEDURE Compose(VAR first: INTEGER; second: INTEGER): BOOLEAN;
+VAR at, l, v, t: INTEGER; found: BOOLEAN;
+BEGIN
+  l := first - LBase; v := second - VBase; t := second - TBase; found := FALSE;
+  IF (l >= 0) & (l < LCount) & (v >= 0) & (v < VCount) THEN
+    first := SBase + (l * VCount + v) * TCount; found := TRUE
+  ELSIF (first >= SBase) & (first < SBase + SCount) & ((first - SBase) MOD TCount = 0) & (t > 0) & (t < TCount) THEN
+    first := first + t; found := TRUE
+  ELSE
+    at := Row(T.Composition, T.CompositionWidth, first);
+    WHILE (at >= 0) & ~found & (Number(T.Composition, at) = first) DO
+      IF Number(T.Composition, at + Digits) = second THEN
+        first := Number(T.Composition, at + 2 * Digits); found := TRUE
+      ELSE at := at - T.CompositionWidth
+      END
+    END
+  END
+RETURN found
+END Compose;
+
+(* Visit the run of marks that starts at first, in canonical order. present holds the classes in the run.
+   Reading the run once for each class present puts it in order without storing it, whatever its length,
+   and keeps marks of one class in their order. The time is linear, as there are at most 254 classes.
+   Marks that compose with starter are absorbed. The others are counted in left, and written if emit. *)
+PROCEDURE VisitMarks(src: ARRAY OF BYTE; first: Cursor; present: ARRAY OF SET; compose, emit: BOOLEAN;
+                     VAR starter, left: INTEGER; VAR dst: ARRAY OF BYTE; VAR out: Sink);
+VAR c: Cursor; class, lastClass, last: INTEGER;
+BEGIN
+  left := 0; lastClass := 0; last := 0;
+  IF ~first.done & (first.class # 0) THEN last := 64 * LEN(present) - 1 END;   (* else the run is empty *)
+  FOR class := 1 TO last DO
+    IF class MOD 64 IN present[class DIV 64] THEN
+      c := first;
+      WHILE ~c.done & (c.class # 0) DO
+        IF c.class = class THEN
+          (* A mark is blocked by an earlier mark of its own class that stayed. *)
+          IF ~compose OR (lastClass = class) OR ~Compose(starter, c.scalar) THEN
+            INC(left); lastClass := class;
+            IF emit THEN Put(dst, out, c.scalar) END
+          END
+        END;
+        Advance(src, c)
+      END
+    END
+  END
+END VisitMarks;
+
+(* Write one starter with its marks, and with the starters that compose with it. *)
+PROCEDURE Segment(src: ARRAY OF BYTE; compose: BOOLEAN; VAR c: Cursor; VAR dst: ARRAY OF BYTE; VAR out: Sink);
+VAR marks: Cursor; present: ARRAY 4 OF SET;   (* LIMITS.md#fixed-by-the-standard *)
+    base, starter, left, i: INTEGER; joins, hasStarter, more: BOOLEAN;
+BEGIN
+  hasStarter := c.class = 0; joins := compose & hasStarter;
+  IF hasStarter THEN base := c.scalar; Advance(src, c) END;
+  REPEAT
+    marks := c; more := FALSE;
+    FOR i := 0 TO LEN(present) - 1 DO present[i] := {} END;
+    WHILE ~c.done & (c.class # 0) DO
+      INCL(present[c.class DIV 64], c.class MOD 64); Advance(src, c)
+    END;
+    starter := base;
+    IF joins THEN
+      VisitMarks(src, marks, present, TRUE, FALSE, starter, left, dst, out);
+      (* The next starter can join only when nothing is left between the two. *)
+      more := (left = 0) & ~c.done & Compose(starter, c.scalar);
+      IF more THEN base := starter; Advance(src, c) END
+    END
+  UNTIL ~more;
+  IF hasStarter THEN Put(dst, out, starter) END;
+  VisitMarks(src, marks, present, joins, TRUE, base, left, dst, out)
+END Segment;
+
+PROCEDURE Normalize(src: ARRAY OF BYTE; start, limit: INTEGER; compose: BOOLEAN;
+                    VAR dst: ARRAY OF BYTE; VAR out: Sink);
+VAR c: Cursor;
+BEGIN
+  c.next := start; c.limit := limit; c.index := 0; c.count := 0; c.done := FALSE;
+  Advance(src, c);
+  WHILE ~c.done DO Segment(src, compose, c, dst, out) END
+END Normalize;
+
+(* ---- Case ---- *)
+
+(* Put what a table of expansions has for the scalar, or plain if it has nothing. *)
+PROCEDURE PutExpansion(table: ARRAY OF BYTE; width, scalar, plain: INTEGER; VAR dst: ARRAY OF BYTE; VAR out: Sink);
+VAR c: Cursor; at, i: INTEGER;
+BEGIN
+  at := Exact(table, width, scalar);
+  IF at < 0 THEN Put(dst, out, plain)
+  ELSE
+    ReadItems(table, at, 3, c);
+    FOR i := 0 TO c.count - 1 DO Put(dst, out, c.items[i]) END
+  END
+END PutExpansion;
+
+(* The property Cased, definition D135 of the Unicode Standard. *)
+PROCEDURE IsCased(scalar: INTEGER): BOOLEAN;
+RETURN (CaseOf(CHR(scalar)) # ORD("N")) OR (Category(CHR(scalar)) = Lt)
+END IsCased;
+
+(* The property Case_Ignorable, definition D136: marks, an apostrophe and others that do not end a word. *)
+PROCEDURE IsIgnorable(scalar: INTEGER): BOOLEAN;
+RETURN T.Ignorable[Row(T.Ignorable, T.IgnorableWidth, scalar) + Digits] = ORD("Y")
+END IsIgnorable;
+
+(* Go on with the answer to: is there a cased letter in front, with nothing but ignorable characters behind it? *)
+PROCEDURE Pass(scalar: INTEGER; VAR cased: BOOLEAN);
+BEGIN
+  IF IsCased(scalar) THEN cased := TRUE ELSIF ~IsIgnorable(scalar) THEN cased := FALSE END
+END Pass;
+
+(* Whether a cased letter follows, with nothing but ignorable characters before it. A sigma ends the search of the sigma before it, so
+   all the searches in a text together read it once more at most. *)
+PROCEDURE CasedFollows(src: ARRAY OF BYTE; next, limit: INTEGER): BOOLEAN;
+VAR scalar: INTEGER; cased, ignorable: BOOLEAN;
+BEGIN
+  cased := FALSE; ignorable := TRUE;
+  WHILE ~cased & ignorable & (next < limit) DO
+    scalar := ReadScalar(src, next, limit); cased := IsCased(scalar); ignorable := IsIgnorable(scalar)
+  END
+RETURN cased
+END CasedFollows;
+
+PROCEDURE MapCase(kind: INTEGER; src: ARRAY OF BYTE; start, limit: INTEGER;
+                  VAR dst: ARRAY OF BYTE; VAR out: Sink);
+VAR next, scalar: INTEGER; cased: BOOLEAN;
+BEGIN
+  next := start; cased := FALSE;
+  WHILE next < limit DO
+    scalar := ReadScalar(src, next, limit);
+    IF kind = Fold THEN PutExpansion(T.Fold, T.FoldWidth, scalar, scalar, dst, out)
+    ELSIF kind = Upper THEN PutExpansion(T.FullUpper, T.FullUpperWidth, scalar, Mapped(T.Upper, T.UpperWidth, scalar), dst, out)
+    ELSE
+      (* The condition Final_Sigma, table 3-17 of the Unicode Standard. *)
+      IF (scalar = CapitalSigma) & cased & ~CasedFollows(src, next, limit) THEN Put(dst, out, FinalSigma)
+      ELSE PutExpansion(T.FullLower, T.FullLowerWidth, scalar, Mapped(T.Lower, T.LowerWidth, scalar), dst, out)
+      END;
+      Pass(scalar, cased)
+    END
+  END
+END MapCase;
+
+(* ---- Byte ranges ---- *)
+
+(* The input is known to be valid. *)
+PROCEDURE Run(kind: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range; store: BOOLEAN;
+              VAR dst: ARRAY OF BYTE): INTEGER;
+VAR out: Sink;
+BEGIN
+  out.used := 0; out.store := store;
+  IF (kind = NFC) OR (kind = NFD) THEN
+    Normalize(src, part.start, part.start + part.count, kind = NFC, dst, out)
+  ELSE MapCase(kind, src, part.start, part.start + part.count, dst, out)
+  END
+RETURN out.used
+END Run;
+
+(* The status of the arguments, before anything is done. *)
+PROCEDURE Check(kind: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (kind < NFC) OR (kind > Lower) THEN status := Unsupported
+  ELSIF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSE status := Ok
+  END
+RETURN status
+END Check;
+
+(** How many bytes Transform would write for the same kind, src and part. size changes only on Ok. errorAt is -1, or on InvalidUTF8 the
+    offset in src of the first bad character. *)
+PROCEDURE Measure*(kind: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range; VAR size, errorAt: INTEGER): INTEGER;
+VAR status: INTEGER; unused: ARRAY 1 OF BYTE;
+BEGIN
+  errorAt := -1; status := Check(kind, src, part);
+  IF status = Ok THEN
+    IF U.Validate(src, part, errorAt) # U.Ok THEN status := InvalidUTF8
+    ELSE size := Run(kind, src, part, FALSE, unused)
+    END
+  END
+RETURN status
+END Measure;
+
+(** Convert the UTF-8 in part of src and write the whole result at the start of dst. written is its length in bytes. With these five kinds it
+    is at most three times part.count. kind is NFC, NFD, Fold, Upper or Lower.
+
+    On failure dst and written are as before, and errorAt is -1, or on InvalidUTF8 the offset in src of the first bad character. dst must
+    be another array than src. *)
+PROCEDURE Transform*(kind: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range;
+                     VAR dst: ARRAY OF BYTE; VAR written, errorAt: INTEGER): INTEGER;
+VAR status, size: INTEGER;
+BEGIN
+  status := Measure(kind, src, part, size, errorAt);
+  IF status = Ok THEN
+    IF size > LEN(dst) THEN status := NoSpace
+    ELSE written := Run(kind, src, part, TRUE, dst)
+    END
+  END
+RETURN status
+END Transform;
+
+(* ---- Long texts in pieces ---- *)
+
+(* Whether nothing in front of this scalar can change what becomes of it and of what follows, and the other way round. *)
+PROCEDURE IsBoundary(kind, scalar: INTEGER): BOOLEAN;
+VAR c: Cursor; first: INTEGER; free: BOOLEAN;
+BEGIN
+  free := TRUE;
+  IF (kind = NFC) OR (kind = NFD) THEN
+    Decompose(scalar, c); first := c.items[0]; free := ClassOf(first) = 0;
+    IF free & (kind = NFC) THEN
+      free := ((first < VBase) OR (first >= TBase + TCount)) & (Exact(T.Joining, T.JoiningWidth, first) < 0)
+    END
+  ELSIF kind = Lower THEN free := ~IsCased(scalar) & ~IsIgnorable(scalar)
+  END
+RETURN free
+END IsBoundary;
+
+(** For a text that comes in pieces: a safe place to cut it. Transform of what is before the cut, followed by Transform of what is behind
+    it, gives the same as Transform of the whole, whatever follows part. Convert what is before, and keep the rest for the next piece. The
+    call looks from the end of part for the first place that is surely safe, so there can be a later one that it passes over.
+
+    cut is an offset in src, always in front of a character. It is part.start when no safe place was found behind the start. At the end
+    of the text that does not matter: convert all of part. Before the end put more of the text behind part and call again, or refuse the
+    text when your array is full. part may end in the middle of a character. Bad UTF-8 is not reported here but by Transform. On failure,
+    InvalidRange or Unsupported, cut is as before. *)
+PROCEDURE LastBoundary*(kind: INTEGER; src: ARRAY OF BYTE; part: Bytes.Range; VAR cut: INTEGER): INTEGER;
+VAR rest: Bytes.Range; status, limit, at, scalar: INTEGER; found: BOOLEAN;
+BEGIN
+  status := Check(kind, src, part);
+  IF status = Ok THEN
+    limit := part.start + part.count; at := limit; found := FALSE;
+    WHILE ~found & (at > part.start) DO
+      DEC(at); rest.start := at; rest.count := limit - at;
+      IF U.Next(src, rest, scalar) = U.Ok THEN found := IsBoundary(kind, scalar) END
+    END;
+    cut := at
+  END
+RETURN status
+END LastBoundary;
+END UniText.Core.
